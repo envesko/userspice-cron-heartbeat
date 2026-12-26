@@ -190,7 +190,6 @@ if (!function_exists('cronBeat')) {
     function cronBeat($slug, $status = 'ok', $note = '', $metadata = null)
     {
         global $db;
-        static $provisionalIds = [];
 
         $slug = preg_replace('/[^A-Za-z0-9_\-.]/', '', (string)$slug);
         if ($slug === '') {
@@ -207,7 +206,8 @@ if (!function_exists('cronBeat')) {
             }
         }
 
-        $openId = $status === 'blocked' ? null : ($GLOBALS['__cronRun'][$slug] ?? $provisionalIds[$slug] ?? null);
+        $openId = $status === 'blocked' ? null
+            : ($GLOBALS['__cronRun'][$slug] ?? $GLOBALS['__cronProvisionalRun'][$slug] ?? null);
         $provisional = $openId !== null && !isset($GLOBALS['__cronRun'][$slug]);
         if (!cronHeartbeatRecordRun($slug, $status, $note, $metaJson, $openId, $provisional)) {
             return false;
@@ -216,9 +216,9 @@ if (!function_exists('cronBeat')) {
             unset($GLOBALS['__cronRun'][$slug]);
             // A caller rollback can restore the start even after a successful beat.
             if ($db->inTransaction()) {
-                $provisionalIds[$slug] = $openId;
+                $GLOBALS['__cronProvisionalRun'][$slug] = $openId;
             } else {
-                unset($provisionalIds[$slug]);
+                unset($GLOBALS['__cronProvisionalRun'][$slug]);
             }
         }
         return true;
@@ -322,6 +322,8 @@ if (!function_exists('cronGuard')) {
             exit('Forbidden');
         }
 
+        // A new authorized execution supersedes any retry, even if its start write fails.
+        unset($GLOBALS['__cronRun'][$slug], $GLOBALS['__cronProvisionalRun'][$slug]);
         $runId = cronHeartbeatRecordRun($slug, 'started', '', null);
         if ($runId) {
             $GLOBALS['__cronRun'][$slug] = $runId;

@@ -172,6 +172,29 @@ foreach (['commit', 'rollback'] as $decision) {
     echo "PASS Guarded completion followed by caller $decision and another beat\n";
 }
 
+// A new authorized execution ends the retry window even if its start cannot be saved.
+$slug = cronGuard(['slug' => 'refused-start']);
+$start = cronHeartbeatRuns($slug)[0];
+check($db->beginTransaction() && cronBeat($slug, 'ok') && $db->rollBack() && cronHeartbeatRuns($slug) == [$start],
+    'Roll back the first guarded result');
+$newer = cronHeartbeatRecordRun($slug, 'ok', 'another execution', null);
+check($newer > $start->id && !heartbeatJob($slug)->stale, 'Another execution succeeds before the next guard');
+sql("CREATE TRIGGER reject_start BEFORE INSERT ON cron_heartbeat_runs FOR EACH ROW
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'start temporarily unavailable'");
+check(cronGuard(['slug' => $slug]) === $slug && !$db->inTransaction() && (int) heartbeatJob($slug)->Runs === 2,
+    'The guard allows the job despite the refused start');
+sql('DROP TRIGGER reject_start');
+check(cronBeat($slug, 'fail', 'new failure'), 'Report the new failure after writes resume');
+$history = cronHeartbeatRuns($slug);
+$job = heartbeatJob($slug);
+check($job->stale && $job->LastStatus === 'fail' && $job->LastOutcomeId === $history[0]->id &&
+    (int) $job->Runs === 3 && $history[0]->id > $newer && $history[0]->Status === 'fail' &&
+    (int) $history[1]->id === $newer && $history[1]->Status === 'ok' && $history[2] == $start,
+    'The new failure must stand alone. LastStatus=' . $job->LastStatus .
+    ', history=' . json_encode(array_column($history, 'Status', 'id')));
+check(cronBeat($slug, 'ok'), 'Resolve the new failure');
+echo "PASS A refused guard start cannot reuse a rolled-back completion\n";
+
 cronBeat('signal-only', 'blocked');
 check(heartbeatJob('signal-only')->stale, 'A denied start makes a signal-only job stale');
 sql("UPDATE cron_heartbeat SET Alerted = 1 WHERE CronSlug = 'signal-only'");
