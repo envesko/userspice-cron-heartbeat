@@ -16,7 +16,13 @@ if (in_array($user->data()->id, $master_account)) {
                 LastStatus VARCHAR(40) NULL,
                 LastNote VARCHAR(255) NULL,
                 ExpectedMins INT(11) UNSIGNED NULL,
-                Alerted TINYINT(1) NOT NULL DEFAULT 0
+                Alerted TINYINT(1) NOT NULL DEFAULT 0,
+                LatestRunId BIGINT UNSIGNED NULL,
+                LastOutcomeId BIGINT UNSIGNED NULL,
+                LastCompletedAt DATETIME NULL,
+                LastOutcome VARCHAR(40) NULL,
+                AlertRetryAt DATETIME NULL,
+                AlertClaim CHAR(32) NULL
             )',
         ],
         [
@@ -71,7 +77,9 @@ if (in_array($user->data()->id, $master_account)) {
     }
     if (file_exists($widgetSrc) && file_exists($widgetDest)) {
         foreach (array_diff(scandir($widgetSrc), ['.', '..']) as $file) {
-            if (copy($widgetSrc . $file, $widgetDest . $file)) {
+            // A separate migration refreshes stock copies. Preserve site customizations.
+            if (!file_exists($widgetDest . $file) && !is_link($widgetDest . $file)
+                && copy($widgetSrc . $file, $widgetDest . $file)) {
                 logger($user->data()->id, 'CronHeartbeat', "[INSTALL] [FILES] [SUCCESS] Copied widget/{$file}");
             }
         }

@@ -4,9 +4,12 @@
 
 $chJobs = function_exists('cronHeartbeatJobs') ? cronHeartbeatJobs() : [];
 $chStale = 0;
+$chStarted = 0;
 foreach ($chJobs as $j) {
     if (!empty($j->stale)) {
         $chStale++;
+    } elseif ($j->LastStatus === 'started') {
+        $chStarted++;
     }
 }
 ?>
@@ -21,7 +24,9 @@ foreach ($chJobs as $j) {
       <p class="card-text text-muted mb-0">No cron heartbeats recorded yet.</p>
     <?php } else { ?>
       <p class="card-text mb-2">
-        <?php if ($chStale === 0) { ?>
+        <?php if ($chStale === 0 && $chStarted > 0) { ?>
+          <span class="badge bg-secondary"><?= $chStarted ?> started without a result</span>
+        <?php } elseif ($chStale === 0) { ?>
           <span class="badge bg-success">All <?= count($chJobs) ?> jobs healthy</span>
         <?php } else { ?>
           <span class="badge bg-danger"><?= $chStale ?> of <?= count($chJobs) ?> job(s) need attention</span>
@@ -29,11 +34,11 @@ foreach ($chJobs as $j) {
       </p>
       <ul class="list-unstyled mb-2" style="max-height:180px;overflow:auto">
         <?php foreach ($chJobs as $j) {
-            $dot = !empty($j->stale) ? 'text-danger' : 'text-success';
+            $dot = !empty($j->stale) ? 'text-danger' : ($j->LastStatus === 'started' ? 'text-secondary' : 'text-success');
         ?>
           <li class="d-flex justify-content-between border-bottom py-1">
             <span><i class="fa fa-circle <?= $dot ?> me-1" style="font-size:.6rem"></i><?= safeReturn($j->CronSlug) ?></span>
-            <small class="text-muted"><?= $j->LastRun ? safeReturn($j->LastRun) : 'never' ?></small>
+            <small class="text-muted"><?= $j->LastStatus === 'started' ? 'Started ' : '' ?><?= $j->LastRun ? safeReturn($j->LastRun) : 'never' ?></small>
           </li>
         <?php } ?>
       </ul>

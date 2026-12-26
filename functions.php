@@ -59,26 +59,125 @@ if (!function_exists('cronGuardAllowedIps')) {
     }
 }
 
-if (!function_exists('cronHeartbeatTouchSummary')) {
-    /** Upsert the per-slug summary row. $bumpRuns controls whether the Runs counter increments. */
-    function cronHeartbeatTouchSummary($slug, $status, $note, $bumpRuns)
+// Track the newest start separately from the newest run with a result.
+// An overlapping job can report a result while its successor is still working.
+if (!function_exists('cronHeartbeatRecordRun')) {
+    function cronHeartbeatRecordRun($slug, $status, $note, $metadata, $openId = null)
     {
         global $db;
+        // A guard and its beat share a request, even if other requests prune the row.
+        static $committedStarts = [];
+        if ($openId !== null && (!is_int($openId) || $openId < 1)) {
+            return false;
+        }
         $now = date('Y-m-d H:i:s');
-        $existing = $db->query('SELECT id, Runs FROM cron_heartbeat WHERE CronSlug = ?', [$slug]);
-        $data = ['LastRun' => $now, 'LastStatus' => $status, 'LastNote' => $note];
-        if ($existing->count()) {
-            $row = $existing->first();
-            if ($bumpRuns) {
-                $data['Runs'] = (int)$row->Runs + 1;
+        $started = $status === 'started';
+        $ownsTransaction = false;
+        try {
+            if (!$db->inTransaction()) {
+                $ownsTransaction = $db->beginTransaction();
+                if (!$ownsTransaction) {
+                    return false;
+                }
             }
-            // a fresh run clears any outstanding stale-alert flag (recovery)
-            $data['Alerted'] = 0;
-            $db->update('cron_heartbeat', $row->id, $data);
-        } else {
-            $data['CronSlug'] = $slug;
-            $data['Runs'] = $bumpRuns ? 1 : 0;
-            $db->insert('cron_heartbeat', $data);
+            if ($openId) {
+                $runId = $openId;
+                $db->query("UPDATE cron_heartbeat_runs SET Status = ?, Note = ?, Metadata = ?, RunAt = ?
+                    WHERE id = ? AND CronSlug = ? AND Status = 'started'", [$status, $note, $metadata, $now, $runId, $slug]);
+                if ($db->error()) {
+                    return false;
+                }
+                if ($db->count() === 0) {
+                    // A missed update could also be a duplicate or a different job.
+                    // Only accept our own start, older than all retained history.
+                    if (($committedStarts[$runId] ?? null) !== $slug || $started) {
+                        return false;
+                    }
+                    $db->query('SELECT id FROM cron_heartbeat_runs WHERE CronSlug = ? ORDER BY id LIMIT 1 FOR UPDATE', [$slug]);
+                    if ($db->error() || !$db->count() || (int)$db->first()->id <= $runId) {
+                        return false;
+                    }
+                }
+            } else {
+                // Serialize starts on the unique slug before allocating a history ID.
+                $db->query('INSERT INTO cron_heartbeat (CronSlug, Runs) VALUES (?, 1)
+                    ON DUPLICATE KEY UPDATE Runs = Runs + 1', [$slug]);
+                if ($db->error()) {
+                    return false;
+                }
+                // DB::insert() can trace to logs on this connection before lastId().
+                $db->query('INSERT INTO cron_heartbeat_runs (CronSlug, RunAt, Status, Note, Metadata)
+                    VALUES (?, ?, ?, ?, ?)', [$slug, $now, $status, $note, $metadata]);
+                $runId = (int)$db->lastId();
+                if ($db->error() || $runId < 1) {
+                    return false;
+                }
+            }
+
+            if ($openId) {
+                // Preserve the newer start in the dashboard while tracking the last result below.
+                $fields = 'LastRun = IF(LatestRunId = ?, ?, LastRun),
+                    LastStatus = IF(LatestRunId = ?, ?, LastStatus),
+                    LastNote = IF(LatestRunId = ?, ?, LastNote)';
+                $params = [$runId, $now, $runId, $status, $runId, $note];
+            } else {
+                $fields = 'LastRun = ?, LastStatus = ?, LastNote = ?, LatestRunId = ?';
+                $params = [$now, $status, $note, $runId];
+            }
+            if ($started) {
+                // A gate denial alone does not mean this job reports completion.
+                $fields .= ', LastOutcome = IF(LastCompletedAt IS NULL, NULL, LastOutcome),
+                    Alerted = IF(LastCompletedAt IS NULL, 0, Alerted),
+                    AlertClaim = IF(LastCompletedAt IS NULL, NULL, AlertClaim),
+                    AlertRetryAt = IF(LastCompletedAt IS NULL, NULL, AlertRetryAt)';
+            } else {
+                $fields .= ', LastOutcomeId = ?, LastOutcome = ?';
+                $params[] = $runId;
+                $params[] = $status;
+                if ($status !== 'blocked') {
+                    $fields .= ', LastCompletedAt = ?';
+                    $params[] = $now;
+                }
+                if ($status === 'ok') {
+                    $fields .= ', Alerted = 0, AlertClaim = NULL, AlertRetryAt = NULL';
+                }
+            }
+            $params[] = $slug;
+            $where = 'CronSlug = ?';
+            if ($openId) {
+                // A result from a newer execution is authoritative, even if it finished first.
+                $where .= ' AND (LastOutcomeId IS NULL OR LastOutcomeId < ?)';
+                $params[] = $runId;
+            }
+            $db->query("UPDATE cron_heartbeat SET $fields WHERE $where", $params);
+            if ($openId && !$started && $status !== 'blocked' && !$db->error() && $db->count() === 0) {
+                // The first completion resolves a missed deadline only if an allowed
+                // start already cleared the newer denial. Keep an active denial's alert.
+                $db->query('UPDATE cron_heartbeat SET LastCompletedAt = ?,
+                    Alerted = IF(LastOutcome IS NULL, 0, Alerted),
+                    AlertClaim = IF(LastOutcome IS NULL, NULL, AlertClaim),
+                    AlertRetryAt = IF(LastOutcome IS NULL, NULL, AlertRetryAt)
+                    WHERE CronSlug = ? AND LastOutcomeId > ? AND LastCompletedAt IS NULL', [$now, $slug, $runId]);
+            }
+            if ($db->error() || ($ownsTransaction && !$db->commit())) {
+                return false;
+            }
+            if ($openId) {
+                unset($committedStarts[$runId]);
+            } else {
+                // A caller-owned transaction could still roll back the start.
+                if ($started && $ownsTransaction) {
+                    $committedStarts[$runId] = $slug;
+                }
+                cronHeartbeatPrune($slug);
+            }
+            return $runId;
+        } catch (Throwable $e) {
+            return false;
+        } finally {
+            if ($ownsTransaction && $db->inTransaction()) {
+                $db->rollBack();
+            }
         }
     }
 }
@@ -86,17 +185,15 @@ if (!function_exists('cronHeartbeatTouchSummary')) {
 if (!function_exists('cronBeat')) {
     /**
      * Record that a job ran. ONE execution = ONE run-history row (cronGuard opens it, cronBeat
-     * finalizes the SAME row). $metadata: optional array/object stored as JSON (clamped), inspectable
+     * finalizes that row if still retained). $metadata: optional array/object stored as JSON (clamped), inspectable
      * in the admin UI like the UserSpice Logs metadata viewer.
      */
     function cronBeat($slug, $status = 'ok', $note = '', $metadata = null)
     {
-        global $db;
         $slug = preg_replace('/[^A-Za-z0-9_\-.]/', '', (string)$slug);
         if ($slug === '') {
             return false;
         }
-        $now = date('Y-m-d H:i:s');
         $status = substr((string)$status, 0, 40);
         $note = substr((string)$note, 0, 255);
 
@@ -108,30 +205,9 @@ if (!function_exists('cronBeat')) {
             }
         }
 
-        try {
-            $openId = $GLOBALS['__cronRun'][$slug] ?? null;
-            if ($openId) {
-                cronHeartbeatTouchSummary($slug, $status, $note, false);
-                try {
-                    $db->update('cron_heartbeat_runs', (int)$openId, [
-                        'Status' => $status, 'Note' => $note, 'Metadata' => $metaJson, 'RunAt' => $now,
-                    ]);
-                } catch (Exception $e) {
-                }
-            } else {
-                cronHeartbeatTouchSummary($slug, $status, $note, true);
-                try {
-                    $db->insert('cron_heartbeat_runs', [
-                        'CronSlug' => $slug, 'RunAt' => $now, 'Status' => $status, 'Note' => $note, 'Metadata' => $metaJson,
-                    ]);
-                    cronHeartbeatPrune($slug);
-                } catch (Exception $e) {
-                }
-            }
-            return !$db->error();
-        } catch (Exception $e) {
-            return false;
-        }
+        $openId = $GLOBALS['__cronRun'][$slug] ?? null;
+        unset($GLOBALS['__cronRun'][$slug]);
+        return (bool)cronHeartbeatRecordRun($slug, $status, $note, $metaJson, $openId);
     }
 }
 
@@ -175,7 +251,7 @@ if (!function_exists('cronGuard')) {
      */
     function cronGuard($opts = [])
     {
-        global $user, $db;
+        global $user;
 
         $slug = isset($opts['slug']) && $opts['slug'] !== ''
             ? $opts['slug']
@@ -232,15 +308,9 @@ if (!function_exists('cronGuard')) {
             exit('Forbidden');
         }
 
-        // open a run row for this request; cronBeat() finalizes the same row
-        cronHeartbeatTouchSummary($slug, 'ok', '', true);
-        try {
-            $db->insert('cron_heartbeat_runs', [
-                'CronSlug' => $slug, 'RunAt' => date('Y-m-d H:i:s'), 'Status' => 'ok', 'Note' => '', 'Metadata' => null,
-            ]);
-            $GLOBALS['__cronRun'][$slug] = $db->lastId();
-            cronHeartbeatPrune($slug);
-        } catch (Exception $e) {
+        $runId = cronHeartbeatRecordRun($slug, 'started', '', null);
+        if ($runId) {
+            $GLOBALS['__cronRun'][$slug] = $runId;
         }
         return $slug;
     }
@@ -262,10 +332,12 @@ if (!function_exists('cronHeartbeatJobIsStale')) {
         if (empty($row->LastRun)) {
             return true;
         }
-        if (in_array($row->LastStatus, ['fail', 'blocked'], true)) {
+        $outcome = $row->LastStatus === 'started' ? ($row->LastOutcome ?? null) : $row->LastStatus;
+        if (in_array($outcome, ['fail', 'blocked'], true)) {
             return true;
         }
-        $ageMin = (time() - strtotime($row->LastRun)) / 60;
+        $signal = $row->LastStatus === 'started' ? ($row->LastCompletedAt ?? $row->LastRun) : $row->LastRun;
+        $ageMin = (time() - strtotime($signal)) / 60;
         if (!empty($row->ExpectedMins) && (int)$row->ExpectedMins > 0) {
             return $ageMin > (int)$row->ExpectedMins * 2; // missed two expected intervals
         }
@@ -304,40 +376,67 @@ if (!function_exists('cronHeartbeatRuns')) {
     }
 }
 
+// Own the handoff before calling email(). No transaction spans a transport call.
+// Recovery invalidates the claim, so a late result cannot mark a new outage sent.
+if (!function_exists('cronHeartbeatClaimAlert')) {
+    function cronHeartbeatClaimAlert($job)
+    {
+        global $db;
+        $claim = bin2hex(random_bytes(16));
+        $db->query('UPDATE cron_heartbeat SET AlertClaim = ?
+            WHERE id = ? AND Alerted = 0 AND AlertClaim IS NULL
+              AND (AlertRetryAt IS NULL OR AlertRetryAt <= NOW())
+              AND LatestRunId <=> ? AND LastOutcomeId <=> ? AND LastStatus <=> ?
+              AND ExpectedMins <=> ? AND LastRun <=> ? AND LastCompletedAt <=> ?',
+            [$claim, $job->id, $job->LatestRunId, $job->LastOutcomeId, $job->LastStatus,
+                $job->ExpectedMins, $job->LastRun, $job->LastCompletedAt]);
+        return !$db->error() && $db->count() === 1 ? $claim : null;
+    }
+}
+
 if (!function_exists('cronHeartbeatRunAlerts')) {
-    /**
-     * Send a stale alert (once per stale episode) for any job that is stale and not yet alerted.
-     * Returns the number of alerts sent. Uses the core email() mailer.
-     */
+    /** Count accepted alerts only. A transport refusal is eligible again in five minutes. */
     function cronHeartbeatRunAlerts()
     {
         global $db, $settings;
         $cfg = cronHeartbeatConfig();
-        if (!$cfg || (int)$cfg->AlertEnabled !== 1 || empty($cfg->AlertEmail)) {
+        if (!$cfg || (int)$cfg->AlertEnabled !== 1 || empty($cfg->AlertEmail) || $db->inTransaction()) {
             return 0;
         }
         $sent = 0;
         foreach (cronHeartbeatJobs() as $j) {
-            if ($j->stale && (int)($j->Alerted ?? 0) === 0) {
-                $site = isset($settings->site_name) ? $settings->site_name : 'UserSpice';
+            if (!$j->stale || !empty($j->Alerted) || !empty($j->AlertClaim)) {
+                continue;
+            }
+            try {
+                $claim = cronHeartbeatClaimAlert($j);
+                if (!$claim) {
+                    continue;
+                }
+                $site = $settings->site_name ?? 'UserSpice';
                 $subject = "[$site] Cron job '{$j->CronSlug}' is stale";
                 $body = "<p>The cron job <strong>" . htmlspecialchars($j->CronSlug) . "</strong> has not checked in as expected.</p>"
                     . "<ul><li>Last run: " . htmlspecialchars((string)$j->LastRun) . "</li>"
                     . "<li>Last status: " . htmlspecialchars((string)$j->LastStatus) . "</li>"
                     . "<li>Total runs: " . (int)$j->Runs . "</li></ul>"
                     . "<p>Check your scheduler.</p>";
-                $ok = false;
-                try {
-                    $ok = email($cfg->AlertEmail, $subject, $body);
-                } catch (Exception $e) {
-                }
-                $db->query('UPDATE cron_heartbeat SET Alerted = 1 WHERE CronSlug = ?', [$j->CronSlug]);
-                if (function_exists('logger')) {
-                    logger(1, 'CronHeartbeat', "Stale alert for '{$j->CronSlug}' " . ($ok ? 'sent' : 'FAILED') . " to {$cfg->AlertEmail}");
+                $ok = function_exists('email') ? email($cfg->AlertEmail, $subject, $body) : false;
+                if (!is_bool($ok)) {
+                    throw new UnexpectedValueException('Unconfirmed mail result.');
                 }
                 if ($ok) {
-                    $sent++;
+                    ++$sent;
                 }
+                $retry = $ok ? 'NULL' : 'DATE_ADD(NOW(), INTERVAL 5 MINUTE)';
+                $db->query("UPDATE cron_heartbeat SET Alerted = ?, AlertClaim = NULL, AlertRetryAt = $retry
+                    WHERE id = ? AND AlertClaim = ?", [(int)$ok, $j->id, $claim]);
+                $outcome = $db->error() ? 'result not saved' : ($ok ? 'sent' : 'refused');
+            } catch (Throwable $e) {
+                // If handoff may have occurred, retain the claim instead of sending twice.
+                $outcome = 'unconfirmed';
+            }
+            if (function_exists('logger')) {
+                logger(0, 'CronHeartbeat', "Stale alert for '{$j->CronSlug}': $outcome");
             }
         }
         return $sent;

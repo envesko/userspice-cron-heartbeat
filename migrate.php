@@ -1,33 +1,75 @@
 <?php
-// Numbered migrations, applied after a Spice Shaker update (and on activation).
-// Add future schema changes as uniquely-numbered blocks (oldest at top); applied state is
-// tracked in us_plugins.updates so each runs once. Wrapped in the master_account check for security.
 
-include 'plugin_info.php';
-if (in_array($user->data()->id, $master_account) && pluginActive($plugin_name, true)) {
-    $count = 0;
-    $db = DB::getInstance();
+// Called by the UserSpice updater as well as activation. The prior version of
+// functions.php may already be loaded on the update request.
+include __DIR__ . '/plugin_info.php';
+if (!in_array($user->data()->id, $master_account) || !pluginActive($plugin_name, true)) {
+    return;
+}
 
-    $checkQ = $db->query('SELECT id, updates FROM us_plugins WHERE plugin = ?', [$plugin_name]);
-    if ($checkQ->count() > 0) {
-        $check = $checkQ->first();
-        $existing = ($check->updates == '') ? [] : json_decode($check->updates);
+$db = DB::getInstance();
+$registration = $db->query('SELECT id, updates FROM us_plugins WHERE plugin = ?', [$plugin_name])->first();
+$updates = $registration && $registration->updates != '' ? json_decode($registration->updates, true) : [];
+if (!$registration || !is_array($updates)) {
+    usError('Cron Heartbeat could not read its update history.');
+    return;
+}
+if (in_array('00001', $updates, true)) {
+    return;
+}
 
-        // --- migrations go here, each with a unique code ---
-        // $update = '00001';
-        // if (!in_array($update, $existing)) {
-        //     // ...apply the change (ALTER TABLE, etc.)...
-        //     logger($user->data()->id, 'Migrations', "$update applied for $plugin_name");
-        //     $existing[] = $update;
-        //     $count++;
-        // }
-
-        $new = json_encode($existing);
-        $db->update('us_plugins', $check->id, ['updates' => $new, 'last_check' => date('Y-m-d H:i:s')]);
-        if (!$db->error()) {
-            logger($user->data()->id, 'Migrations', "$count migration(s) triggered for $plugin_name");
-        } else {
-            logger($user->data()->id, 'USPlugins', 'Failed to save updates, Error: ' . $db->errorString());
-        }
+$fields = [
+    'LatestRunId' => 'BIGINT UNSIGNED NULL',
+    'LastOutcomeId' => 'BIGINT UNSIGNED NULL',
+    'LastCompletedAt' => 'DATETIME NULL',
+    'LastOutcome' => 'VARCHAR(40) NULL',
+    'AlertRetryAt' => 'DATETIME NULL',
+    'AlertClaim' => 'CHAR(32) NULL',
+];
+$columns = $db->query('SHOW COLUMNS FROM cron_heartbeat')->results();
+if ($db->error() || !$columns) {
+    usError('Cron Heartbeat could not inspect the jobs table.');
+    return;
+}
+$missing = array_diff_key($fields, array_flip(array_column($columns, 'Field')));
+if ($missing) {
+    $changes = [];
+    foreach ($missing as $field => $type) {
+        $changes[] = "ADD COLUMN $field $type";
     }
+    $db->query('ALTER TABLE cron_heartbeat ' . implode(', ', $changes));
+    if ($db->error()) {
+        usError('Cron Heartbeat could not update the jobs table. Retry the migration.');
+        return;
+    }
+}
+// Old guards recorded ok. A denial records a blocked attempt but no job completion.
+$db->query("UPDATE cron_heartbeat SET LastOutcome = LastStatus, LastCompletedAt = LastRun
+    WHERE LastStatus = 'fail' AND LastOutcome IS NULL");
+if ($db->error()) {
+    usError('Cron Heartbeat could not preserve previous failures. Retry the migration.');
+    return;
+}
+
+// Refresh the separately installed widget only when it is a stock copy.
+$widget = $abs_us_root . $us_url_root . 'usersc/widgets/cronheartbeat/widget.php';
+$source = __DIR__ . '/assets/widget/widget.php';
+if (is_file($widget) && !is_link($widget)) {
+    $current = @file_get_contents($widget);
+    if ($current !== false && hash('sha256', str_replace("\r\n", "\n", $current)) === '9873b071a0c14f3c65157eef3e24960873155bd6ec30a4f991393952b3edbaa5') {
+        $temp = $widget . '.' . bin2hex(random_bytes(8)) . '.tmp';
+        if (!@copy($source, $temp) || !@rename($temp, $widget)) {
+            if (is_file($temp)) {
+                @unlink($temp);
+            }
+            usError('Cron Heartbeat could not update the dashboard widget. Retry the migration.');
+            return;
+        }
+    } elseif ($current !== @file_get_contents($source)) {
+        usError('The existing Cron Heartbeat widget was preserved. Check how it displays unfinished runs.');
+    }
+}
+$updates[] = '00001';
+if (!$db->update('us_plugins', $registration->id, ['updates' => json_encode($updates), 'last_check' => date('Y-m-d H:i:s')])) {
+    usError('Cron Heartbeat could not record the update. Retry the migration.');
 }
