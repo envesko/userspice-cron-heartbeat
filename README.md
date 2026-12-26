@@ -190,8 +190,12 @@ restart or denied request can reset `Alerted` and cause a duplicate message.
    accepted before the result was saved. If acceptance is uncertain, keep jobs
    and checks paused pending confirmation. Suppress further mail for an accepted
    outage until verified recovery, even if `Alerted` is still 0. For a confirmed
-   refusal, wait until `now_utc` reaches `AlertRetryAt`, or five minutes from
-   the original refusal if only a matching local marker exists. Keep that
+   refusal, wait at least five minutes from the latest confirmed refusal for
+   the current claim. An expired `AlertRetryAt` can belong to an earlier
+   attempt. Check the mail log and the timestamp of any refusal marker for
+   this claim even when a database deadline exists. Wait until both the
+   stored UTC deadline and the latest refusal delay have passed. If the time
+   or outcome is uncertain, keep jobs and checks paused. Keep that
    outage eligible for retry if still stale. Do not clear claims or flags in bulk.
 3. Roll back only the plugin files and matching stock widget. Preserve local
    customizations, newer columns, data and update history. Do not uninstall,
