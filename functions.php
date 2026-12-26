@@ -191,11 +191,14 @@ if (!function_exists('cronBeat')) {
     {
         global $db;
 
+        // Only cronGuard opens a start. Its blocked attempts stay separate from results.
+        if (!in_array($status, ['ok', 'fail', 'blocked'], true)) {
+            return false;
+        }
         $slug = preg_replace('/[^A-Za-z0-9_\-.]/', '', (string)$slug);
         if ($slug === '') {
             return false;
         }
-        $status = substr((string)$status, 0, 40);
         $note = substr((string)$note, 0, 255);
 
         $metaJson = null;

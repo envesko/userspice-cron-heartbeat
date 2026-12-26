@@ -14,7 +14,7 @@ schedules jobs. Cron Heartbeat checks the results your jobs report.
 - The dashboard distinguishes unfinished runs from successful ones. The settings
   page shows when an alert is waiting for a retry or needs a mail log check.
 
-Tested with UserSpice 6.2.1. [Pause jobs before upgrading from 1.0.0](#upgrading-from-100).
+Tested with UserSpice 6.2.1. [Pause jobs before upgrading from 1.0.0 or an earlier beta](#upgrading-from-100).
 
 ## Install
 1. Copy this folder to `usersc/plugins/cronheartbeat/`.
@@ -36,6 +36,14 @@ configuration page, expand **Runs** to see recent results and select the magnify
 glass to inspect metadata. The fourth `cronBeat()` argument accepts details such
 as row counts. Keep sensitive data out of notes and metadata. A working example
 ships in `files/example_cron.php`.
+
+Report the exact lowercase string `ok` (the default) or `fail`. Earlier builds
+accepted custom statuses that could hide a failure and leave its alert set.
+Map those callers to the actual outcome and put extra detail in the note or
+metadata. Only `cronGuard()` opens a run. Passing `started` or any unknown status
+to `cronBeat()` returns `false` without changing history, the job or its alerts.
+You can correct the result on the same guard in the same request. The guard
+still uses `blocked` to record a separate denial.
 
 If a guarded `cronBeat()` returns `false` after a database rollback, retry it in
 the same request before calling `cronGuard()` again. The retry also works if
@@ -102,22 +110,106 @@ Check the mail log. An old file cannot release a newer claim.
 
 ## Upgrading from 1.0.0
 
-1. Pause guarded jobs and stale checks. Let running jobs finish. Back up the
-   three plugin tables and any customized dashboard widget.
-2. Update the active plugin through UserSpice as a master administrator.
-   Migration `00001` adds tracking fields and keeps your settings, run history
-   and existing alert flags. It refreshes the stock 1.0.0 widget. If you have a
-   customized widget, review how it displays started and unfinished runs.
-3. Before resuming jobs, confirm that `us_plugins.updates` for `cronheartbeat`
-   contains `"00001"` and `cron_heartbeat` includes `BlockedRunId`. Earlier beta
-   builds used the same marker. Reapply the update if the column is missing.
-   Extraction alone can succeed while PHP still has the old
-   migration cached. If the marker is missing, check the migration errors,
-   ensure PHP has reloaded the new files, then reapply the update and verify again.
-4. Resume jobs and checks. Confirm an expected result in **Tracked jobs**.
-   Version 1.0.0 recorded starts as successes, so old successes alone cannot
-   establish which jobs report completion. A preserved alert flag also cannot
-   prove the old mailer accepted a message. Review outstanding failures.
+Use these steps for earlier betas too. Pause all jobs and both scheduled and
+manual stale checks. Stop new requests to cron endpoints and let in-flight
+work finish. Back up the three plugin tables, the plugin registration and the
+installed widget. Update the active plugin through UserSpice as a master
+administrator.
+
+### Verify the update before resuming
+
+Earlier betas already recorded `00001`. The update can add `BlockedRunId` and
+then fail during a row repair or widget replacement. Check for migration errors
+and run these read-only queries in the site database while jobs remain paused.
+
+```sql
+SELECT status, updates FROM us_plugins WHERE plugin = 'cronheartbeat';
+
+SELECT LatestRunId, LastOutcomeId, BlockedRunId, LastCompletedAt,
+       LastOutcome, AlertRetryAt, AlertClaim
+FROM cron_heartbeat LIMIT 0;
+
+SELECT COUNT(*) AS pending_repairs FROM cron_heartbeat
+WHERE (LastOutcomeId IS NOT NULL AND (LastOutcome = 'blocked' OR LastOutcome IS NULL))
+   OR (LastStatus = 'fail' AND LastOutcome IS NULL);
+```
+
+Expect one active registration with the string `"00001"` in the updates array,
+a successful column check (zero rows by design) and zero pending repairs.
+Compare affected rows with the backup.
+
+- For beta denials, `BlockedRunId` should hold the old outcome ID if the block
+  was active or be null if the block had cleared. The denial should be gone
+  from `LastOutcomeId` and `LastOutcome`. Only a matching `LatestRunId` should
+  be cleared, preserving a newer start.
+- Old failures missing an outcome should now have `LastOutcome = 'fail'` and
+  `LastCompletedAt = LastRun`. Settings, history and alert flags should be intact.
+
+For a stock widget, verify the plugin files against the new package, then
+compare the installed widget with the shipped copy from the site root.
+
+```sh
+cmp usersc/plugins/cronheartbeat/assets/widget/widget.php usersc/widgets/cronheartbeat/widget.php
+```
+
+Expect exit code 0. Investigate a missing, unreadable or different file.
+The migration replaces only recognized old stock files. Preserve custom files
+and symlinks. Review their differences and merge the display changes so
+unfinished runs and outstanding failures or blocks remain visible.
+
+If a check fails, keep jobs and checks paused. Review the updater errors,
+correct database or widget directory permissions as needed and make sure PHP
+has reloaded the new files. Reapply the update as a master administrator and
+repeat all checks. The repairs run even with `00001` present. Do not remove the
+marker. Resolve any remaining discrepancies against the backup before resuming.
+
+Review outstanding failures and mail logs. Version 1.0.0 recorded starts as
+successes and could mark a refused alert as sent. Resume jobs, confirm an
+expected result in **Tracked jobs**, then resume checks.
+
+## Returning to 1.0.0
+
+Version 1.0.0 ignores `AlertClaim` and `AlertRetryAt`. Even a failed run,
+restart or denied request can reset `Alerted` and cause a duplicate message.
+
+1. Pause all jobs, including standalone beats, and block new requests to cron
+   endpoints. Pause scheduled checks and **Run stale check**. Drain running
+   jobs and mail handoffs. Back up the current tables, registration, code and
+   widget. Preserve any local refusal markers and their timestamps.
+2. While still on 1.0.1, review each open outage against run history and mail
+   logs. This read-only query lists jobs with alert state.
+
+   ```sql
+   SELECT CronSlug, Alerted, AlertClaim IS NOT NULL AS claimed,
+          AlertRetryAt, UTC_TIMESTAMP() AS now_utc
+   FROM cron_heartbeat
+   WHERE Alerted = 1 OR AlertClaim IS NOT NULL OR AlertRetryAt IS NOT NULL;
+   ```
+
+   Record the outcome per job outside the plugin. A claim can mean mail was
+   accepted before the result was saved. If acceptance is uncertain, keep jobs
+   and checks paused pending confirmation. Suppress further mail for an accepted
+   outage until verified recovery, even if `Alerted` is still 0. For a confirmed
+   refusal, wait until `now_utc` reaches `AlertRetryAt`, or five minutes from
+   the original refusal if only a matching local marker exists. Keep that
+   outage eligible for retry if still stale. Do not clear claims or flags in bulk.
+3. Roll back only the plugin files and matching stock widget. Preserve local
+   customizations, newer columns, data and update history. Do not uninstall,
+   delete the plugin or restore an older database over newer runs. Reload PHP.
+4. Resume jobs only after reconciling all handoffs and waiting out refusal
+   deadlines. Keep scheduled and manual checks off while any outage that
+   already triggered an accepted alert persists. Monitor jobs and outstanding
+   retries separately. Version 1.0.0 records starts as successes and sets
+   `Alerted` even on mail refusal. If you need one alert per outage, keep
+   checks off throughout 1.0.0.
+5. Before returning to 1.0.1, pause and drain again. Back up the latest state,
+   reapply the update and repeat the [upgrade checks](#verify-the-update-before-resuming).
+   Version 1.0.0 leaves the newer outcome, denial, claim and retry fields
+   untouched. The migration cannot reconstruct intervening runs. Compare those
+   fields and `Alerted` with the saved record, real job results and mail logs.
+   Preserve suppression only for the same open outages. Resolve stale claims
+   and deadlines so a later outage can alert. Keep jobs and checks paused for
+   per-job review if any state is still uncertain.
 
 ## Running the regression suite from source
 

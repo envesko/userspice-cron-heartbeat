@@ -243,14 +243,31 @@ cronGuard(['slug' => 'delivery']);
 check((int) heartbeatJob('delivery')->Alerted === 1, 'A restart alone is not recovery');
 cronBeat('delivery', 'fail');
 check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === 2, 'The restarted job is still failing');
-cronGuard(['slug' => 'delivery']);
-cronBeat('delivery', 'ok');
+
+$failure = heartbeatJob('delivery');
+$history = cronHeartbeatRuns('delivery');
+$result = cronBeat('delivery', 'success');
 $job = heartbeatJob('delivery');
-check(!$job->stale && !(int) $job->Alerted, 'Confirmed recovery clears the alert');
+check($result === false && $job == $failure && cronHeartbeatRuns('delivery') == $history,
+    'An unknown result must leave the alerted failure intact. ' .
+    json_encode(['returned' => $result, 'status' => $job->LastStatus, 'stale' => $job->stale, 'alerted' => $job->Alerted]));
+
+cronGuard(['slug' => 'delivery']);
+$pendingJob = heartbeatJob('delivery');
+$history = cronHeartbeatRuns('delivery');
+foreach (['started', 'error', 'OK', true] as $invalid) {
+    check(cronBeat('delivery', $invalid, 'invalid result') === false && heartbeatJob('delivery') == $pendingJob &&
+        cronHeartbeatRuns('delivery') == $history, 'Reject invalid guarded status ' . json_encode($invalid));
+}
+check(cronBeat('delivery', 'ok'), 'A corrected result completes the pending guard');
+$job = heartbeatJob('delivery');
+check($job->LastOutcomeId === $history[0]->id && $job->Runs === $pendingJob->Runs &&
+    !$job->stale && !(int) $job->Alerted, 'Confirmed recovery on the original run clears the alert');
 cronGuard(['slug' => 'delivery']);
 cronBeat('delivery', 'fail');
 check(cronHeartbeatRunAlerts() === 1 && mailAttempts() === 3, 'A new outage receives a new alert');
 check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === 3, 'Repeated scans do not repeat accepted alerts');
+echo "PASS Invalid beats preserve failure and guarded recovery, then the next outage alerts once\n";
 
 // Stale detection must not drift forward when an outcome-reporting job keeps crashing.
 cronBeat('delivery', 'ok');
