@@ -35,9 +35,13 @@ foreach ($chJobs as $j) {
       <ul class="list-unstyled mb-2" style="max-height:180px;overflow:auto">
         <?php foreach ($chJobs as $j) {
             $dot = !empty($j->stale) ? 'text-danger' : ($j->LastStatus === 'started' ? 'text-secondary' : 'text-success');
+            $failed = ($j->LastOutcome ?? null) === 'fail' || $j->LastStatus === 'fail';
+            $blocked = !empty($j->BlockedRunId) || $j->LastStatus === 'blocked';
         ?>
           <li class="d-flex justify-content-between border-bottom py-1">
-            <span><i class="fa fa-circle <?= $dot ?> me-1" style="font-size:.6rem"></i><?= safeReturn($j->CronSlug) ?></span>
+            <span><i class="fa fa-circle <?= $dot ?> me-1" style="font-size:.6rem"></i><?= safeReturn($j->CronSlug) ?>
+              <?php if ($failed || $blocked) { ?><small class="text-danger"><?= $failed ? 'Failed' : 'Blocked' ?></small><?php } ?>
+            </span>
             <small class="text-muted"><?= $j->LastStatus === 'started' ? 'Started ' : '' ?><?= $j->LastRun ? safeReturn($j->LastRun) : 'never' ?></small>
           </li>
         <?php } ?>

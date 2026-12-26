@@ -16,7 +16,7 @@ require $pluginDir . '/functions.php'; // Repeated includes must remain safe.
 
 class Server
 {
-    public static function getClientIp() { return '127.0.0.1'; }
+    public static function getClientIp() { return ($GLOBALS['argv'][2] ?? '') === 'deny' ? '192.0.2.1' : '127.0.0.1'; }
 }
 
 function hasPerm($permissions, $userId = null) { return false; }
@@ -36,9 +36,25 @@ function mailAttempts()
     return (int) sql('SELECT COUNT(*) AS n FROM fixture_mail')->first()->n;
 }
 
+function storedJob($slug)
+{
+    return sql('SELECT * FROM cron_heartbeat WHERE CronSlug = ?', [$slug])->first();
+}
+
+function heartbeatWorker($action, $slug = '')
+{
+    $process = proc_open([PHP_BINARY, __FILE__, 'worker', $action, $slug], [1 => ['pipe', 'w']], $pipes);
+    check($process !== false, "Launch $action worker");
+    $output = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    check(proc_close($process) === 0, "Complete $action worker");
+    return $output;
+}
+
 function email($to, $subject, $body)
 {
-    global $accept;
+    global $accept, $lastMessage;
+    $lastMessage = $body;
     sql('INSERT INTO fixture_mail (recipient, subject) VALUES (?, ?)', [$to, $subject]);
     if ($accept === 'pause') {
         // Hold the mail handoff until the other process has checked the same outage.
@@ -54,8 +70,12 @@ function email($to, $subject, $body)
     return $accept;
 }
 
-if ($worker && in_array($argv[2], ['pause', 'check'], true)) {
-    $accept = $argv[2] === 'pause' ? 'pause' : true;
+if ($worker && $argv[2] === 'deny') {
+    cronGuard(['slug' => $argv[3]]);
+    throw new RuntimeException('An unauthorized request reached the job');
+}
+if ($worker && in_array($argv[2], ['pause', 'check', 'refuse'], true)) {
+    $accept = ['pause' => 'pause', 'check' => true, 'refuse' => false][$argv[2]];
     require $pluginDir . '/files/check_stale.php';
     exit(0);
 }
@@ -94,6 +114,32 @@ check(count($history) === 1 && $history[0]->id === $run->id && (int) $job->Runs 
 check(cronBeat('standalone') && !heartbeatJob('standalone')->stale, 'A standalone beat needs no guard');
 check(cronBeat('standalone', 'blocked') && heartbeatJob('standalone')->stale, 'Blocked is immediately stale');
 check(cronBeat('standalone', 'ok') && !heartbeatJob('standalone')->stale, 'A successful beat recovers');
+
+// Reject the summary after the history UPDATE. The whole guarded beat must roll back.
+foreach ([false, true] as $superseded) {
+    $slug = cronGuard(['slug' => $superseded ? 'retry-older' : 'retry-current']);
+    $id = $GLOBALS['__cronRun'][$slug];
+    sql("CREATE TRIGGER reject_summary BEFORE UPDATE ON cron_heartbeat FOR EACH ROW
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'summary temporarily unavailable'");
+    check(!cronBeat($slug, 'ok') && !$db->inTransaction() && cronHeartbeatRuns($slug)[0]->Status === 'started',
+        'The failed summary write rolls back the history change');
+    sql('DROP TRIGGER reject_summary');
+    if ($superseded) {
+        $newer = cronHeartbeatRecordRun($slug, 'fail', 'newer', null);
+        check($newer > $id && heartbeatJob($slug)->stale, 'Another request fails before the retry');
+    }
+    check(cronBeat($slug, 'ok', 'retry') && !isset($GLOBALS['__cronRun'][$slug]), 'The retry commits');
+    $job = heartbeatJob($slug);
+    $history = cronHeartbeatRuns($slug);
+    $retried = end($history);
+    check(count($history) === 1 + (int) $superseded && (int) $job->Runs === count($history) &&
+        (int) $retried->id === $id && $retried->Status === 'ok' && $retried->Note === 'retry',
+        'A retry completes the same guarded run exactly once');
+    check((int) $job->LastOutcomeId === ($superseded ? $newer : $id) && $job->stale === $superseded &&
+        $job->LastStatus === ($superseded ? 'fail' : 'ok'), 'A retry cannot replace a newer result');
+    check(cronBeat($slug, 'ok'), 'Resolve the retry fixture');
+}
+echo "PASS Guarded retries after an atomic rollback with and without a newer completion\n";
 
 cronBeat('signal-only', 'blocked');
 check(heartbeatJob('signal-only')->stale, 'A denied start makes a signal-only job stale');
@@ -160,47 +206,169 @@ cronGuard(['slug' => 'delivery']);
 check(heartbeatJob('delivery')->stale, 'An uncompleted restart cannot hide a missed deadline');
 cronBeat('delivery', 'ok');
 
-// A separate request can be denied while a job is reporting its very first result.
+// Reject only writes that finish a mail handoff. Session variables survive the failed statement.
+$slug = 'mail-write-outage';
+sql("CREATE TRIGGER reject_handoff BEFORE UPDATE ON cron_heartbeat FOR EACH ROW
+    BEGIN
+        IF OLD.AlertClaim IS NOT NULL AND NEW.AlertClaim IS NULL AND COALESCE(@reject_writes, 1) > 0 THEN
+            SET @reject_writes = @reject_writes - 1;
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'handoff write unavailable';
+        END IF;
+    END");
+$prior = mailAttempts();
+check(cronBeat($slug, 'fail'), 'Start the mail outage');
+check(str_contains(heartbeatWorker('refuse'), '0 alert(s) sent') && mailAttempts() === ++$prior,
+    'Refusal with persistent database errors does not count as sent');
+$refused = heartbeatJob($slug);
+check(!empty($refused->AlertClaim) && !$refused->Alerted && !$refused->AlertRetryAt,
+    'The failed writes left a claim in the database');
+check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior, 'No resend during the write outage');
+sql('SET @reject_writes = 0');
+check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior, 'Restoring writes respects the retry delay');
+$retry = sql('SELECT AlertClaim, TIMESTAMPDIFF(SECOND, NOW(), AlertRetryAt) AS delay_seconds
+    FROM cron_heartbeat WHERE CronSlug = ?', [$slug])->first();
+check($retry->AlertClaim === null && $retry->delay_seconds > 270 && $retry->delay_seconds <= 300,
+    'A fresh checker recovers the original five-minute retry after persistent write errors');
+sql("UPDATE cron_heartbeat SET AlertRetryAt = NOW() WHERE CronSlug = ?", [$slug]);
+check(cronHeartbeatRunAlerts() === 1 && cronHeartbeatRunAlerts() === 0 && mailAttempts() === ++$prior,
+    'Recovered refusal is retried once');
+check(cronBeat($slug, 'ok'), 'Close the recovered outage');
+
+$accept = false;
+sql('SET @reject_writes = 1');
+check(cronBeat($slug, 'fail') && cronHeartbeatRunAlerts() === 0 && mailAttempts() === ++$prior &&
+    heartbeatJob($slug)->AlertRetryAt !== null && heartbeatJob($slug)->AlertClaim === null,
+    'A single failed write retries the transition without resending mail');
+check(cronBeat($slug, 'ok'), 'Resolve the transient write failure');
+
+// A refusal recorded too late must never release a different (possibly accepted) handoff.
+check(cronBeat($slug, 'fail') && str_contains(heartbeatWorker('refuse'), '0 alert(s) sent') &&
+    mailAttempts() === ++$prior, 'Create an unresolved refusal');
+$old = heartbeatJob($slug);
+$marker = cronHeartbeatRefusalPath($old->AlertClaim);
+check(is_file($marker) && filesize($marker) === 0 && touch($marker, time() - 301), 'Age only the refusal marker');
+check(cronBeat($slug, 'ok'), 'Recovery invalidates the refused claim');
+foreach ([true, 'timeout', null] as $handoff) {
+    $accept = $handoff;
+    sql('SET @reject_writes = 2');
+    check(cronBeat($slug, 'fail') && cronHeartbeatRunAlerts() === (int) ($accept === true) &&
+        mailAttempts() === ++$prior, 'Attempt a different handoff');
+    $unknown = storedJob($slug);
+    sql('SET @reject_writes = 0');
+    check(!empty($unknown->AlertClaim) && $unknown->AlertClaim !== $old->AlertClaim &&
+        !is_file(cronHeartbeatRefusalPath($unknown->AlertClaim)), 'Only a boolean refusal creates a retry record');
+    if ($handoff === true) {
+        check(!cronHeartbeatRecoverRefusal($old) && !is_file($marker) && storedJob($slug) == $unknown,
+            'A checker holding the old refusal cannot change a different claim');
+    }
+    check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior && storedJob($slug) == $unknown,
+        'An old refusal cannot release an accepted or uncertain claim');
+    check(cronBeat($slug, 'ok'), 'Close the uncertain handoff');
+}
+$accept = true;
+check(cronBeat($slug, 'fail') && str_contains(heartbeatWorker('refuse'), '0 alert(s) sent') &&
+    mailAttempts() === ++$prior, 'Create a refusal that outlasts the retry delay');
+$marker = cronHeartbeatRefusalPath(heartbeatJob($slug)->AlertClaim);
+check(touch($marker, time() - 301) && cronHeartbeatRunAlerts() === 1 && cronHeartbeatRunAlerts() === 0 &&
+    mailAttempts() === ++$prior && !is_file($marker), 'A due refusal retries immediately and consumes the marker');
+sql('DROP TRIGGER reject_handoff');
+check(cronBeat($slug, 'ok'), 'Recover the final mail fixture');
+echo "PASS Refused mail after transient and persistent write errors, exact claims and uncertain handoffs\n";
+
+// A denial has its own history row. It cannot order authorized completions.
 foreach (['fail', 'ok'] as $result) {
     $slug = cronGuard(['slug' => 'first-result-' . $result]);
     $running = $GLOBALS['__cronRun'][$slug];
-    unset($GLOBALS['__cronRun'][$slug]);
-    cronBeat($slug, 'blocked');
-    sql('UPDATE cron_heartbeat SET Alerted = 1 WHERE CronSlug = ?', [$slug]);
-    $GLOBALS['__cronRun'][$slug] = $running;
-    check(cronBeat($slug, $result) && heartbeatJob($slug)->LastStatus === 'blocked',
-        'An older result cannot erase a newer denial');
+    $prior = mailAttempts();
+    check(heartbeatWorker('deny', $slug) === 'Forbidden' && cronHeartbeatRunAlerts() === 1,
+        'A denied request alerts while the first run is open');
+    $denied = heartbeatJob($slug);
+    check($denied->stale && $denied->LastStatus === 'blocked' && $denied->LastOutcomeId === null &&
+        $denied->BlockedRunId === cronHeartbeatRuns($slug)[0]->id && (int) $denied->LatestRunId === $running &&
+        $denied->LastOutcome === null && $denied->LastCompletedAt === null, 'A denial is not a completion');
+    check(cronBeat($slug, $result, 'actual result'), 'The allowed job reports after a denial');
+    $job = heartbeatJob($slug);
+    $history = cronHeartbeatRuns($slug);
+    check($job->LastStatus === $result && $job->LastNote === 'actual result' && $job->LastOutcome === $result &&
+        (int) $job->LastOutcomeId === $running && $job->LastCompletedAt === $job->LastRun &&
+        $job->stale === ($result === 'fail') && (int) $job->Alerted === (int) $job->stale &&
+        count($history) === 2 && $history[0]->Status === 'blocked' && $history[1]->Status === $result,
+        'Show the authorized result and retain the denial in history');
+    check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior + 1,
+        'An uninterrupted outage gets only one alert');
     cronGuard(['slug' => $slug]);
     $job = heartbeatJob($slug);
-    check($job->stale && (int) $job->Alerted === 1 && $job->LastCompletedAt !== null,
-        'A denial overlapping the first result cannot turn a reporting job into a signal-only job');
-    check(cronBeat($slug, 'ok') && !heartbeatJob($slug)->stale, 'A newer completed run resolves the denial');
+    check($job->stale === ($result === 'fail') && (int) $job->Alerted === (int) $job->stale &&
+        $job->LastCompletedAt !== null, 'An unfinished restart preserves the real result and alert');
+    check(cronBeat($slug, 'ok') && !heartbeatJob($slug)->stale, 'A successful completion recovers');
 }
 
-// Reverse the order: an allowed start clears the denial before the first result arrives.
+// C has already cleared B as a signal. A can report a fresh failure, never a second denial.
 foreach (['ok', 'fail'] as $result) {
     $slug = cronGuard(['slug' => 'cleared-denial-' . $result]);
     $first = $GLOBALS['__cronRun'][$slug];
-    unset($GLOBALS['__cronRun'][$slug]);
     $prior = mailAttempts();
-    check(cronBeat($slug, 'blocked') && cronHeartbeatRunAlerts() === 1 && mailAttempts() === $prior + 1,
+    check(heartbeatWorker('deny', $slug) === 'Forbidden' && cronHeartbeatRunAlerts() === 1 && mailAttempts() === $prior + 1,
         'The denial triggers one accepted alert');
-    $denied = heartbeatJob($slug)->LastOutcomeId;
     cronGuard(['slug' => $slug]);
     $latest = $GLOBALS['__cronRun'][$slug];
+    check(!heartbeatJob($slug)->stale && !(int) heartbeatJob($slug)->Alerted && heartbeatJob($slug)->BlockedRunId === null,
+        'The new signal clears the denial before the first result');
     $GLOBALS['__cronRun'][$slug] = $first;
     check(cronBeat($slug, $result), 'The first run reports its late result');
     $job = heartbeatJob($slug);
-    check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior + 1,
-        "A late $result cannot alert again for a cleared denial");
-    check(!$job->stale && !(int) $job->Alerted && $job->LastCompletedAt !== null && $job->LastOutcome === null &&
-        $job->LastOutcomeId === $denied && (int) $job->LatestRunId === $latest && $job->LastStatus === 'started',
-        'Completion tracking begins without reviving the denial or replacing the newer start');
+    $failed = $result === 'fail';
+    check($job->stale === $failed && !(int) $job->Alerted && $job->LastCompletedAt !== null &&
+        $job->LastOutcome === $result && (int) $job->LastOutcomeId === $first &&
+        (int) $job->LatestRunId === $latest && $job->LastStatus === 'started' &&
+        array_column(cronHeartbeatRuns($slug), 'Status') === ['started', 'blocked', $result],
+        'The actual result determines health without reviving the denial or replacing the newer start');
+    check(cronHeartbeatRunAlerts() === (int) $failed && cronHeartbeatRunAlerts() === 0 &&
+        mailAttempts() === $prior + 1 + (int) $failed, 'Only a late failure opens a new outage');
+    if ($failed) {
+        check(str_contains($lastMessage, 'Last result: fail') && str_contains($lastMessage, 'Last status: started'),
+            'The alert names the failure while the newer start is pending');
+    }
     $GLOBALS['__cronRun'][$slug] = $latest;
-    check(cronBeat($slug, 'fail') && cronHeartbeatRunAlerts() === 1 && mailAttempts() === $prior + 2,
-        'A failure from the newer run triggers its own alert');
+    check(cronBeat($slug, 'fail') && cronHeartbeatRunAlerts() === (int) !$failed && mailAttempts() === $prior + 2,
+        'The newer failure alerts only if this outage has not already alerted');
     check(cronBeat($slug, 'ok') && !heartbeatJob($slug)->stale, 'A subsequent success recovers the job');
 }
+
+$slug = 'reporting-denial';
+check(cronBeat($slug, 'ok'), 'Establish a job that reports results');
+$completed = heartbeatJob($slug);
+cronGuard(['slug' => $slug]);
+$older = $GLOBALS['__cronRun'][$slug];
+check(heartbeatWorker('deny', $slug) === 'Forbidden', 'A reporting job gets a denial');
+cronGuard(['slug' => $slug]);
+$job = heartbeatJob($slug);
+check($job->stale && $job->LastStatus === 'started' && $job->LastOutcome === 'ok' &&
+    $job->LastOutcomeId === $completed->LastOutcomeId && $job->LastCompletedAt === $completed->LastCompletedAt,
+    'An unfinished restart leaves the denial active and the last genuine result intact');
+check(cronBeat($slug, 'fail'), 'The newer authorized run fails');
+$failure = storedJob($slug);
+$GLOBALS['__cronRun'][$slug] = $older;
+check(cronBeat($slug, 'ok') && storedJob($slug) == $failure && heartbeatJob($slug)->stale &&
+    $failure->LastStatus === 'fail', 'An older success cannot clear a newer failure across a denial');
+check(cronBeat($slug, 'ok') && !heartbeatJob($slug)->stale, 'A newer success clears the outage');
+
+// When denial follows both starts, recovering the job must restore the latest open start.
+cronGuard(['slug' => $slug]);
+$first = $GLOBALS['__cronRun'][$slug];
+cronGuard(['slug' => $slug]);
+$latest = $GLOBALS['__cronRun'][$slug];
+$start = heartbeatJob($slug);
+check(heartbeatWorker('deny', $slug) === 'Forbidden' && heartbeatJob($slug)->stale, 'An intervening denial is stale');
+$GLOBALS['__cronRun'][$slug] = $first;
+check(cronBeat($slug, 'ok'), 'The older run supplies the newest genuine result');
+$job = heartbeatJob($slug);
+check(!$job->stale && $job->LastStatus === 'started' && $job->LastRun === $start->LastRun &&
+    $job->LastNote === '' && (int) $job->LatestRunId === $latest && (int) $job->LastOutcomeId === $first,
+    'Recovery leaves the later run pending without the denial note');
+$GLOBALS['__cronRun'][$slug] = $latest;
+check(cronBeat($slug, 'ok'), 'Finish the later run');
+echo "PASS Authorized outcomes, blocked requests, newer starts and one alert per outage\n";
 
 // The allowed start can itself miss its deadline before the first completion arrives.
 foreach (['snapshot' => null, 'accepted' => true, 'uncertain' => 'timeout', 'refused' => false] as $case => $handoff) {
@@ -341,10 +509,27 @@ check(!$job->stale && !(int) $job->Alerted && (int) $job->LastOutcomeId === $pen
     cronHeartbeatRuns($slug, 200) == $history, 'Recovery preserves newer starts without recreating old history');
 echo "PASS Late failure, alert, recovery and invalid completions after history pruning\n";
 
+// Earlier beta builds already marked 00001 and put denial IDs in the result column.
+cronBeat('beta-blocked', 'blocked');
+cronBeat('beta-cleared', 'blocked');
+sql("UPDATE cron_heartbeat SET LastOutcomeId = BlockedRunId, LatestRunId = BlockedRunId,
+    LastOutcome = 'blocked', Alerted = 1 WHERE CronSlug IN ('beta-blocked', 'beta-cleared')");
+cronGuard(['slug' => 'beta-cleared']);
+sql("UPDATE cron_heartbeat SET LastOutcome = NULL WHERE CronSlug = 'beta-cleared'");
+sql('ALTER TABLE cron_heartbeat DROP BlockedRunId');
+lifecycle('migrate');
+$blocked = heartbeatJob('beta-blocked');
+$cleared = heartbeatJob('beta-cleared');
+check($blocked->stale && $blocked->Alerted && $blocked->BlockedRunId === cronHeartbeatRuns('beta-blocked')[0]->id &&
+    $blocked->LastOutcomeId === null && $blocked->LastOutcome === null && !$cleared->stale &&
+    $cleared->LastOutcomeId === null && $cleared->BlockedRunId === null &&
+    (int) $cleared->LatestRunId === $GLOBALS['__cronRun']['beta-cleared'],
+    'Reapplying the beta keeps active and cleared denials separate from genuine outcomes');
+
 // Simulate the old schema and an already alerted failure. Preserve history and custom widgets.
 $widget = $abs_us_root . '/usersc/widgets/cronheartbeat/widget.php';
 file_put_contents($widget, '<?php // Custom dashboard');
-sql("ALTER TABLE cron_heartbeat DROP LatestRunId, DROP LastOutcomeId, DROP LastOutcome, DROP LastCompletedAt, DROP AlertRetryAt, DROP AlertClaim");
+sql("ALTER TABLE cron_heartbeat DROP LatestRunId, DROP LastOutcomeId, DROP BlockedRunId, DROP LastOutcome, DROP LastCompletedAt, DROP AlertRetryAt, DROP AlertClaim");
 sql("UPDATE cron_heartbeat SET LastStatus = 'fail', Alerted = 1 WHERE CronSlug = 'delivery'");
 sql("UPDATE cron_heartbeat SET LastStatus = 'blocked', Alerted = 1 WHERE CronSlug = 'signal-only'");
 sql("UPDATE us_plugins SET updates = '[]' WHERE plugin = 'cronheartbeat'");

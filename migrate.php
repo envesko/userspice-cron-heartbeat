@@ -14,13 +14,10 @@ if (!$registration || !is_array($updates)) {
     usError('Cron Heartbeat could not read its update history.');
     return;
 }
-if (in_array('00001', $updates, true)) {
-    return;
-}
-
 $fields = [
     'LatestRunId' => 'BIGINT UNSIGNED NULL',
     'LastOutcomeId' => 'BIGINT UNSIGNED NULL',
+    'BlockedRunId' => 'BIGINT UNSIGNED NULL',
     'LastCompletedAt' => 'DATETIME NULL',
     'LastOutcome' => 'VARCHAR(40) NULL',
     'AlertRetryAt' => 'DATETIME NULL',
@@ -43,6 +40,19 @@ if ($missing) {
         return;
     }
 }
+// Earlier beta builds also marked 00001. They used a denied request as
+// LastOutcomeId, including after a signal-only start cleared the denial.
+if (in_array('00001', $updates, true)) {
+    $db->query("UPDATE cron_heartbeat SET
+        BlockedRunId = IF(LastOutcome = 'blocked', LastOutcomeId, NULL),
+        LatestRunId = IF(LatestRunId = LastOutcomeId, NULL, LatestRunId),
+        LastOutcomeId = NULL, LastOutcome = NULL
+        WHERE LastOutcomeId IS NOT NULL AND (LastOutcome = 'blocked' OR LastOutcome IS NULL)");
+    if ($db->error()) {
+        usError('Cron Heartbeat could not separate blocked attempts. Retry the migration.');
+        return;
+    }
+}
 // Old guards recorded ok. A denial records a blocked attempt but no job completion.
 $db->query("UPDATE cron_heartbeat SET LastOutcome = LastStatus, LastCompletedAt = LastRun
     WHERE LastStatus = 'fail' AND LastOutcome IS NULL");
@@ -56,7 +66,11 @@ $widget = $abs_us_root . $us_url_root . 'usersc/widgets/cronheartbeat/widget.php
 $source = __DIR__ . '/assets/widget/widget.php';
 if (is_file($widget) && !is_link($widget)) {
     $current = @file_get_contents($widget);
-    if ($current !== false && hash('sha256', str_replace("\r\n", "\n", $current)) === '9873b071a0c14f3c65157eef3e24960873155bd6ec30a4f991393952b3edbaa5') {
+    $stock = [
+        '9873b071a0c14f3c65157eef3e24960873155bd6ec30a4f991393952b3edbaa5', // 1.0.0
+        'bafc45f61f6c352789b3c0b8e1936c0084871226d452de34686b8896d6ec1d3e', // Earlier beta
+    ];
+    if ($current !== false && in_array(hash('sha256', str_replace("\r\n", "\n", $current)), $stock, true)) {
         $temp = $widget . '.' . bin2hex(random_bytes(8)) . '.tmp';
         if (!@copy($source, $temp) || !@rename($temp, $widget)) {
             if (is_file($temp)) {
@@ -68,6 +82,9 @@ if (is_file($widget) && !is_link($widget)) {
     } elseif ($current !== @file_get_contents($source)) {
         usError('The existing Cron Heartbeat widget was preserved. Check how it displays unfinished runs.');
     }
+}
+if (in_array('00001', $updates, true)) {
+    return;
 }
 $updates[] = '00001';
 if (!$db->update('us_plugins', $registration->id, ['updates' => json_encode($updates), 'last_check' => date('Y-m-d H:i:s')])) {

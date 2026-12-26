@@ -114,51 +114,46 @@ if (!function_exists('cronHeartbeatRecordRun')) {
                 }
             }
 
-            if ($openId) {
-                // Preserve the newer start in the dashboard while tracking the last result below.
-                $fields = 'LastRun = IF(LatestRunId = ?, ?, LastRun),
-                    LastStatus = IF(LatestRunId = ?, ?, LastStatus),
-                    LastNote = IF(LatestRunId = ?, ?, LastNote)';
+            if ($status === 'blocked') {
+                // A denial has its own row, never an authorized start or result ID.
+                // Keep an open start's time in case an older run reports first.
+                $fields = "BlockedRunId = ?, LastStatus = 'blocked', LastNote = ?,
+                    LastRun = IF(LatestRunId > COALESCE(LastOutcomeId, 0), LastRun, ?)";
+                $params = [$runId, $note, $now];
+            } elseif ($openId) {
+                // A newer authorized run without a result is still in progress,
+                // even if a denial was the most recent event on the dashboard.
+                $fields = "LastRun = IF(LatestRunId = ?, ?, LastRun),
+                    LastStatus = IF(LatestRunId = ?, ?, 'started'),
+                    LastNote = IF(LatestRunId = ?, ?, '')";
                 $params = [$runId, $now, $runId, $status, $runId, $note];
             } else {
                 $fields = 'LastRun = ?, LastStatus = ?, LastNote = ?, LatestRunId = ?';
                 $params = [$now, $status, $note, $runId];
             }
             if ($started) {
-                // A gate denial alone does not mean this job reports completion.
-                $fields .= ', LastOutcome = IF(LastCompletedAt IS NULL, NULL, LastOutcome),
+                // Until the first completion, an allowed start is a recovery signal.
+                $fields .= ', BlockedRunId = IF(LastCompletedAt IS NULL, NULL, BlockedRunId),
                     Alerted = IF(LastCompletedAt IS NULL, 0, Alerted),
                     AlertClaim = IF(LastCompletedAt IS NULL, NULL, AlertClaim),
                     AlertRetryAt = IF(LastCompletedAt IS NULL, NULL, AlertRetryAt)';
-            } else {
-                $fields .= ', LastOutcomeId = ?, LastOutcome = ?';
+            } elseif ($status !== 'blocked') {
+                $fields .= ', LastOutcomeId = ?, LastOutcome = ?, LastCompletedAt = ?';
                 $params[] = $runId;
                 $params[] = $status;
-                if ($status !== 'blocked') {
-                    $fields .= ', LastCompletedAt = ?';
-                    $params[] = $now;
-                }
+                $params[] = $now;
                 if ($status === 'ok') {
-                    $fields .= ', Alerted = 0, AlertClaim = NULL, AlertRetryAt = NULL';
+                    $fields .= ', BlockedRunId = NULL, Alerted = 0, AlertClaim = NULL, AlertRetryAt = NULL';
                 }
             }
             $params[] = $slug;
             $where = 'CronSlug = ?';
             if ($openId) {
-                // A result from a newer execution is authoritative, even if it finished first.
+                // Only a newer authorized result can supersede this one.
                 $where .= ' AND (LastOutcomeId IS NULL OR LastOutcomeId < ?)';
                 $params[] = $runId;
             }
             $db->query("UPDATE cron_heartbeat SET $fields WHERE $where", $params);
-            if ($openId && !$started && $status !== 'blocked' && !$db->error() && $db->count() === 0) {
-                // The first completion resolves a missed deadline only if an allowed
-                // start already cleared the newer denial. Keep an active denial's alert.
-                $db->query('UPDATE cron_heartbeat SET LastCompletedAt = ?,
-                    Alerted = IF(LastOutcome IS NULL, 0, Alerted),
-                    AlertClaim = IF(LastOutcome IS NULL, NULL, AlertClaim),
-                    AlertRetryAt = IF(LastOutcome IS NULL, NULL, AlertRetryAt)
-                    WHERE CronSlug = ? AND LastOutcomeId > ? AND LastCompletedAt IS NULL', [$now, $slug, $runId]);
-            }
             if ($db->error() || ($ownsTransaction && !$db->commit())) {
                 return false;
             }
@@ -205,9 +200,14 @@ if (!function_exists('cronBeat')) {
             }
         }
 
-        $openId = $GLOBALS['__cronRun'][$slug] ?? null;
-        unset($GLOBALS['__cronRun'][$slug]);
-        return (bool)cronHeartbeatRecordRun($slug, $status, $note, $metaJson, $openId);
+        $openId = $status === 'blocked' ? null : ($GLOBALS['__cronRun'][$slug] ?? null);
+        if (!cronHeartbeatRecordRun($slug, $status, $note, $metaJson, $openId)) {
+            return false;
+        }
+        if ($openId !== null) {
+            unset($GLOBALS['__cronRun'][$slug]);
+        }
+        return true;
     }
 }
 
@@ -329,7 +329,7 @@ if (!function_exists('cronHeartbeatJobIsStale')) {
     /** Stale if: never run, failed/blocked, or past its threshold. Per-job ExpectedMins wins over the global StaleHours. */
     function cronHeartbeatJobIsStale($row)
     {
-        if (empty($row->LastRun)) {
+        if (empty($row->LastRun) || !empty($row->BlockedRunId)) {
             return true;
         }
         $outcome = $row->LastStatus === 'started' ? ($row->LastOutcome ?? null) : $row->LastStatus;
@@ -386,11 +386,75 @@ if (!function_exists('cronHeartbeatClaimAlert')) {
         $db->query('UPDATE cron_heartbeat SET AlertClaim = ?
             WHERE id = ? AND Alerted = 0 AND AlertClaim IS NULL
               AND (AlertRetryAt IS NULL OR AlertRetryAt <= NOW())
-              AND LatestRunId <=> ? AND LastOutcomeId <=> ? AND LastStatus <=> ?
+              AND LatestRunId <=> ? AND LastOutcomeId <=> ? AND BlockedRunId <=> ? AND LastStatus <=> ?
               AND ExpectedMins <=> ? AND LastRun <=> ? AND LastCompletedAt <=> ?',
-            [$claim, $job->id, $job->LatestRunId, $job->LastOutcomeId, $job->LastStatus,
+            [$claim, $job->id, $job->LatestRunId, $job->LastOutcomeId, $job->BlockedRunId, $job->LastStatus,
                 $job->ExpectedMins, $job->LastRun, $job->LastCompletedAt]);
         return !$db->error() && $db->count() === 1 ? $claim : null;
+    }
+}
+
+if (!function_exists('cronHeartbeatRefusalPath')) {
+    function cronHeartbeatRefusalPath($claim)
+    {
+        return sys_get_temp_dir() . '/cronheartbeat-refused-' . hash('sha256', $claim);
+    }
+}
+
+if (!function_exists('cronHeartbeatSaveRefusal')) {
+    // True if saved, false if superseded, null if the database could not confirm the write.
+    function cronHeartbeatSaveRefusal($id, $claim, $refusedAt = null)
+    {
+        global $db;
+        try {
+            $db->query('UPDATE cron_heartbeat SET AlertClaim = NULL,
+                AlertRetryAt = DATE_ADD(COALESCE(FROM_UNIXTIME(?), NOW()), INTERVAL 5 MINUTE)
+                WHERE id = ? AND AlertClaim = ? AND Alerted = 0', [$refusedAt, $id, $claim]);
+            if (!$db->error()) {
+                return $db->count() === 1;
+            }
+        } catch (Throwable $e) {
+            // A connection failure can throw instead of setting DB::error().
+        }
+        return null;
+    }
+}
+
+if (!function_exists('cronHeartbeatDeferRefusal')) {
+    function cronHeartbeatDeferRefusal($id, $claim)
+    {
+        // Retry only the conditional write, never the handoff.
+        for ($attempt = 0; $attempt < 2; ++$attempt) {
+            $saved = cronHeartbeatSaveRefusal($id, $claim);
+            if ($saved !== null) {
+                return $saved ? 'refused' : 'superseded';
+            }
+        }
+        // Only an explicit refusal creates this empty file. Its mtime starts the delay.
+        $marker = @fopen(cronHeartbeatRefusalPath($claim), 'x');
+        if (!$marker) {
+            return 'refused, retry could not be saved';
+        }
+        fclose($marker);
+        return 'refused, retry pending locally';
+    }
+}
+
+if (!function_exists('cronHeartbeatRecoverRefusal')) {
+    function cronHeartbeatRecoverRefusal($job)
+    {
+        $path = cronHeartbeatRefusalPath($job->AlertClaim);
+        clearstatcache(true, $path);
+        $refusedAt = @filemtime($path);
+        if ($refusedAt === false || is_link($path) || !is_file($path)) {
+            return false;
+        }
+        $saved = cronHeartbeatSaveRefusal($job->id, $job->AlertClaim, $refusedAt);
+        if ($saved !== null) {
+            @unlink($path);
+        }
+        // The normal claim checks both the database deadline and the stale snapshot.
+        return $saved === true;
     }
 }
 
@@ -405,10 +469,13 @@ if (!function_exists('cronHeartbeatRunAlerts')) {
         }
         $sent = 0;
         foreach (cronHeartbeatJobs() as $j) {
-            if (!$j->stale || !empty($j->Alerted) || !empty($j->AlertClaim)) {
+            if (!$j->stale || !empty($j->Alerted)) {
                 continue;
             }
             try {
+                if (!empty($j->AlertClaim) && !cronHeartbeatRecoverRefusal($j)) {
+                    continue;
+                }
                 $claim = cronHeartbeatClaimAlert($j);
                 if (!$claim) {
                     continue;
@@ -418,6 +485,8 @@ if (!function_exists('cronHeartbeatRunAlerts')) {
                 $body = "<p>The cron job <strong>" . htmlspecialchars($j->CronSlug) . "</strong> has not checked in as expected.</p>"
                     . "<ul><li>Last run: " . htmlspecialchars((string)$j->LastRun) . "</li>"
                     . "<li>Last status: " . htmlspecialchars((string)$j->LastStatus) . "</li>"
+                    . ($j->LastStatus !== 'fail' && $j->LastOutcome === 'fail' ? "<li>Last result: fail</li>" : "")
+                    . ($j->LastStatus === 'started' && !empty($j->BlockedRunId) ? "<li>Blocked request</li>" : "")
                     . "<li>Total runs: " . (int)$j->Runs . "</li></ul>"
                     . "<p>Check your scheduler.</p>";
                 $ok = function_exists('email') ? email($cfg->AlertEmail, $subject, $body) : false;
@@ -426,11 +495,12 @@ if (!function_exists('cronHeartbeatRunAlerts')) {
                 }
                 if ($ok) {
                     ++$sent;
+                    $db->query('UPDATE cron_heartbeat SET Alerted = 1, AlertClaim = NULL, AlertRetryAt = NULL
+                        WHERE id = ? AND AlertClaim = ?', [$j->id, $claim]);
+                    $outcome = $db->error() ? 'result not saved' : 'sent';
+                } else {
+                    $outcome = cronHeartbeatDeferRefusal($j->id, $claim);
                 }
-                $retry = $ok ? 'NULL' : 'DATE_ADD(NOW(), INTERVAL 5 MINUTE)';
-                $db->query("UPDATE cron_heartbeat SET Alerted = ?, AlertClaim = NULL, AlertRetryAt = $retry
-                    WHERE id = ? AND AlertClaim = ?", [(int)$ok, $j->id, $claim]);
-                $outcome = $db->error() ? 'result not saved' : ($ok ? 'sent' : 'refused');
             } catch (Throwable $e) {
                 // If handoff may have occurred, retain the claim instead of sending twice.
                 $outcome = 'unconfirmed';

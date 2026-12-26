@@ -7,6 +7,8 @@ schedules jobs. Cron Heartbeat checks the results your jobs report.
 
 - A guarded run now shows **Started** until it reports a result. The result updates
   the same history row while it is retained. Restarting a failed job leaves the outage open.
+- A denied request has its own history row. It cannot replace a job's result.
+  The dashboard shows a failure even while a newer run is still in progress.
 - Overlapping checks share one alert per outage. A successful result clears the
   alert so the next outage can trigger another message.
 - The dashboard distinguishes unfinished runs from successful ones. The settings
@@ -34,6 +36,11 @@ configuration page, expand **Runs** to see recent results and select the magnify
 glass to inspect metadata. The fourth `cronBeat()` argument accepts details such
 as row counts. Keep sensitive data out of notes and metadata. A working example
 ships in `files/example_cron.php`.
+
+If a guarded `cronBeat()` returns `false` after a database rollback, retry it in
+the same request before calling `cronGuard()` again. The retry uses the original
+run ID. A successful beat closes that run. Another beat without a guard records
+a separate execution.
 
 ## Access control
 
@@ -66,6 +73,12 @@ a 10-minute interval makes the job stale after more than 20 minutes without a si
   job summary without adding another history row. Call `cronGuard()` before
   opening a database transaction so it can commit the start independently.
 
+When a request is blocked while a job is running, the job can still report
+success and clear the alert. A failure keeps the same outage open. If a newer
+allowed start already cleared the denial before the first result arrived, a
+late failure opens a new outage. A late success leaves the denial cleared.
+In both cases the newer start stays visible until it finishes.
+
 An accepted alert suppresses further messages for that outage. Recovery resets
 the alert without sending a separate email. If UserSpice's mailer returns
 `false`, the next check at least five minutes later can retry. If a check stops
@@ -73,6 +86,14 @@ mid-send or the mailer throws an exception, the alert stays unconfirmed until
 recovery. Check the mail log before acting. A mailer can return `false` after a
 timeout even if the server received the message, so a retry could duplicate it.
 Acceptance alone cannot confirm inbox delivery.
+
+If the database cannot save a refusal, the checker retries the write once.
+If both writes fail, it creates an empty file in PHP's temporary directory.
+The filename contains a hash of the random claim. The file's timestamp lets
+the next check restore the five-minute delay for that exact claim. Checkers
+need access to the same temporary directory for this fallback. If the file
+cannot be created or is lost, the claim stays unconfirmed until recovery.
+Check the mail log. An old file cannot release a newer claim.
 
 ## Upgrading from 1.0.0
 
@@ -83,7 +104,9 @@ Acceptance alone cannot confirm inbox delivery.
    and existing alert flags. It refreshes the stock 1.0.0 widget. If you have a
    customized widget, review how it displays started and unfinished runs.
 3. Before resuming jobs, confirm that `us_plugins.updates` for `cronheartbeat`
-   contains `"00001"`. Extraction alone can succeed while PHP still has the old
+   contains `"00001"` and `cron_heartbeat` includes `BlockedRunId`. Earlier beta
+   builds used the same marker. Reapply the update if the column is missing.
+   Extraction alone can succeed while PHP still has the old
    migration cached. If the marker is missing, check the migration errors,
    ensure PHP has reloaded the new files, then reapply the update and verify again.
 4. Resume jobs and checks. Confirm an expected result in **Tracked jobs**.

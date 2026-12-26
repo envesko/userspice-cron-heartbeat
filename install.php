@@ -19,6 +19,7 @@ if (in_array($user->data()->id, $master_account)) {
                 Alerted TINYINT(1) NOT NULL DEFAULT 0,
                 LatestRunId BIGINT UNSIGNED NULL,
                 LastOutcomeId BIGINT UNSIGNED NULL,
+                BlockedRunId BIGINT UNSIGNED NULL,
                 LastCompletedAt DATETIME NULL,
                 LastOutcome VARCHAR(40) NULL,
                 AlertRetryAt DATETIME NULL,

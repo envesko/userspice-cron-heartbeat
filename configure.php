@@ -227,6 +227,12 @@ cronBeat($slug, 'ok', 'processed 12 rows', [
                       </form>
                     </td>
                     <td><span class="badge <?= !$ok ? 'ehb-badge-bad' : ($label === 'Started' ? 'bg-secondary' : 'ehb-badge-ok') ?>"><?= safeReturn($label) ?></span>
+                      <?php if ($j->LastStatus !== 'fail' && ($j->LastOutcome ?? null) === 'fail') { ?>
+                        <br><small>Last completed run failed</small>
+                      <?php } ?>
+                      <?php if ($j->LastStatus === 'started' && !empty($j->BlockedRunId)) { ?>
+                        <br><small>Blocked request</small>
+                      <?php } ?>
                       <?php if (!empty($j->AlertClaim)) { ?>
                         <br><small>Alert in progress or unconfirmed. Check the mail log.</small>
                       <?php } elseif (!empty($j->AlertRetryAt)) { ?>
