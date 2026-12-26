@@ -17,7 +17,8 @@ jobs:
         run: |
           SLUG=$(php -r 'include "plugin_info.php"; echo $plugin_name;')
           mkdir -p "build/$SLUG"
-          rsync -a --exclude='.git' --exclude='.github' --exclude='*.zip' --exclude='build' ./ "build/$SLUG/"
+          rsync -a --exclude='.git' --exclude='.github' --exclude='*.zip' --exclude='build' \
+            --exclude='.gitignore' --exclude='.php-cs-fixer.php' --exclude='ai_instructions.md' ./ "build/$SLUG/"
           (cd build && zip -rq "../$SLUG.zip" "$SLUG")
           # Identical algorithm to users/parsers/downloader.php
           HASH=$(php -r 'echo base64_encode(hash_file("sha256", $argv[1]));' "$SLUG.zip")
