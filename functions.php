@@ -423,20 +423,26 @@ if (!function_exists('cronHeartbeatSaveRefusal')) {
 if (!function_exists('cronHeartbeatDeferRefusal')) {
     function cronHeartbeatDeferRefusal($id, $claim)
     {
+        $refusedAt = time();
         // Retry only the conditional write, never the handoff.
         for ($attempt = 0; $attempt < 2; ++$attempt) {
-            $saved = cronHeartbeatSaveRefusal($id, $claim);
+            $saved = cronHeartbeatSaveRefusal($id, $claim, $refusedAt);
             if ($saved !== null) {
                 return $saved ? 'refused' : 'superseded';
             }
         }
-        // Only an explicit refusal creates this empty file. Its mtime starts the delay.
-        $marker = @fopen(cronHeartbeatRefusalPath($claim), 'x');
-        if (!$marker) {
+        // Set the empty marker's mtime before publishing it. A hard link cannot replace an existing marker.
+        $staged = @tempnam(sys_get_temp_dir(), 'cronheartbeat-');
+        if ($staged === false) {
             return 'refused, retry could not be saved';
         }
-        fclose($marker);
-        return 'refused, retry pending locally';
+        try {
+            $published = @touch($staged, $refusedAt) && function_exists('link')
+                && @link($staged, cronHeartbeatRefusalPath($claim));
+        } finally {
+            @unlink($staged);
+        }
+        return $published ? 'refused, retry pending locally' : 'refused, retry could not be saved';
     }
 }
 

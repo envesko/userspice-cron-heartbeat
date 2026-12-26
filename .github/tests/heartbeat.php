@@ -211,6 +211,10 @@ $slug = 'mail-write-outage';
 sql("CREATE TRIGGER reject_handoff BEFORE UPDATE ON cron_heartbeat FOR EACH ROW
     BEGIN
         IF OLD.AlertClaim IS NOT NULL AND NEW.AlertClaim IS NULL AND COALESCE(@reject_writes, 1) > 0 THEN
+            IF @first_retry = 0 THEN
+                SET @first_retry = UNIX_TIMESTAMP(NEW.AlertRetryAt);
+                DO SLEEP(1);
+            END IF;
             SET @reject_writes = @reject_writes - 1;
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'handoff write unavailable';
         END IF;
@@ -235,11 +239,37 @@ check(cronHeartbeatRunAlerts() === 1 && cronHeartbeatRunAlerts() === 0 && mailAt
 check(cronBeat($slug, 'ok'), 'Close the recovered outage');
 
 $accept = false;
-sql('SET @reject_writes = 1');
-check(cronBeat($slug, 'fail') && cronHeartbeatRunAlerts() === 0 && mailAttempts() === ++$prior &&
-    heartbeatJob($slug)->AlertRetryAt !== null && heartbeatJob($slug)->AlertClaim === null,
-    'A single failed write retries the transition without resending mail');
-check(cronBeat($slug, 'ok'), 'Resolve the transient write failure');
+// Hold the first write across a clock tick. Compare exact deadlines regardless of how long it takes.
+$drift = [];
+foreach ([1, 2] as $failures) {
+    sql("SET @reject_writes = $failures, @first_retry = 0");
+    check(cronBeat($slug, 'fail') && cronHeartbeatRunAlerts() === 0 && mailAttempts() === ++$prior,
+        'Retry the delayed write without resending mail');
+    $firstRetry = (int) sql('SELECT @first_retry AS deadline')->first()->deadline;
+    check($firstRetry > 0, 'The first refusal write reached the delay');
+    if ($failures === 2) {
+        $refused = storedJob($slug);
+        $marker = cronHeartbeatRefusalPath($refused->AlertClaim);
+        check(!empty($refused->AlertClaim) && is_file($marker), 'Both saves failed with a matching marker');
+        $refusedAt = filemtime($marker);
+        $drift['marker'] = $refusedAt + 300 - $firstRetry;
+        sql('SET @reject_writes = 2');
+        cronHeartbeatDeferRefusal($refused->id, $refused->AlertClaim);
+        clearstatcache(true, $marker);
+        check(filemtime($marker) === $refusedAt && storedJob($slug) == $refused,
+            'A second writer cannot replace the original evidence or clear the pending claim');
+        check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior && !is_file($marker),
+            'Restore the delayed refusal without an early resend');
+    }
+    $retry = sql('SELECT AlertClaim, UNIX_TIMESTAMP(AlertRetryAt) AS deadline FROM cron_heartbeat WHERE CronSlug = ?',
+        [$slug])->first();
+    check($retry->AlertClaim === null && $retry->deadline !== null, 'The retry was saved for the refused claim');
+    $drift[$failures === 1 ? 'second save' : 'recovery'] = (int) $retry->deadline - $firstRetry;
+    check(cronBeat($slug, 'ok'), 'Resolve the delayed refusal');
+}
+check($drift === ['second save' => 0, 'marker' => 0, 'recovery' => 0],
+    'Database waits must not extend the refusal deadline. Drift in seconds ' . json_encode($drift));
+echo "PASS Original deadline after delayed refusal writes and marker recovery\n";
 
 // A refusal recorded too late must never release a different (possibly accepted) handoff.
 check(cronBeat($slug, 'fail') && str_contains(heartbeatWorker('refuse'), '0 alert(s) sent') &&
