@@ -6,12 +6,12 @@ Cron Manager (which schedules + logs its own jobs to `crons_logs`); this tracks 
 
 ## Public functions (defined in functions.php, auto-loaded globally when active)
 - `cronGuard($opts = [])` - call FIRST in a cron file. Gates access (loopback ∪ `settings.cron_ip` ∪
-  plugin allowlist, or a CLI secret, or `admin_ok` in a browser), opens a run row, returns the slug.
+  plugin allowlist, or a CLI secret, or `admin_ok` in a browser), opens a started run and returns the slug. Only an explicit ok recovers a failed job.
   Opts: `slug` (default = folder name), `admin_ok` (bool).
 - `cronBeat($slug, $status='ok', $note='', $metadata=null)` - finalize the run (status/note/JSON
   metadata, clamped to 16 KB). One execution = one history row.
 - `cronHeartbeatJobs()` / `cronHeartbeatRuns($slug, $limit)` - read summary + per-run history.
-- `cronHeartbeatRunAlerts()` - email the configured address once per stale episode.
+- `cronHeartbeatRunAlerts()` - claim one alert per outage, delay retries for refused mail and hold unconfirmed handoffs until recovery.
 - `cronGuardAllowedIps()` - effective allowlist + open flag.
 
 ## Tables

@@ -152,7 +152,7 @@ $ajaxToken = Token::generate();
             <div class="mb-3">
               <label for="alert_email" class="form-label">Alert email</label>
               <input type="email" id="alert_email" name="alert_email" class="form-control" value="<?= safeReturn($alertEmail) ?>" placeholder="ops@example.com">
-              <div class="form-text">Sent once per stale episode (cleared on recovery). Schedule <code>files/check_stale.php</code> to drive it.</div>
+              <div class="form-text">One accepted alert per outage. Refused mail is eligible for retry after five minutes. Schedule <code>files/check_stale.php</code> to drive it.</div>
             </div>
             <button type="submit" class="btn ehb-btn">Save settings</button>
           </form>
@@ -198,7 +198,7 @@ cronBeat($slug, 'ok', 'processed 12 rows', [
             <button class="btn btn-sm btn-outline-primary" title="Run the stale-alert check now"><i class="fa fa-bell me-1"></i>Run stale check</button>
           </form>
         </div>
-        <div class="card-body p-0">
+        <div class="card-body p-0 table-responsive">
           <?php if (empty($jobs)) { ?>
             <div class="p-3 text-muted">No heartbeats recorded yet. Run a guarded cron job and it will appear here.</div>
           <?php } else { ?>
@@ -208,6 +208,7 @@ cronBeat($slug, 'ok', 'processed 12 rows', [
                 <?php foreach ($jobs as $i => $j) {
                     $ok = !$j->stale;
                     $label = $ok ? 'Healthy' : 'Stale';
+                    if ($j->LastStatus === 'started') { $label = $ok ? 'Started' : 'No completion'; }
                     if ($j->LastStatus === 'fail') { $label = 'Failed'; }
                     if ($j->LastStatus === 'blocked') { $label = 'Blocked'; }
                     $runs = cronHeartbeatRuns($j->CronSlug, 25);
@@ -225,7 +226,19 @@ cronBeat($slug, 'ok', 'processed 12 rows', [
                         <button class="btn btn-sm btn-outline-secondary" title="Save expected interval"><i class="fa fa-save"></i></button>
                       </form>
                     </td>
-                    <td><span class="badge <?= $ok ? 'ehb-badge-ok' : 'ehb-badge-bad' ?>"><?= safeReturn($label) ?></span></td>
+                    <td><span class="badge <?= !$ok ? 'ehb-badge-bad' : ($label === 'Started' ? 'bg-secondary' : 'ehb-badge-ok') ?>"><?= safeReturn($label) ?></span>
+                      <?php if ($j->LastStatus !== 'fail' && ($j->LastOutcome ?? null) === 'fail') { ?>
+                        <br><small>Last completed run failed</small>
+                      <?php } ?>
+                      <?php if ($j->LastStatus === 'started' && !empty($j->BlockedRunId)) { ?>
+                        <br><small>Blocked request</small>
+                      <?php } ?>
+                      <?php if (!empty($j->AlertClaim)) { ?>
+                        <br><small>Alert in progress or unconfirmed. Check the mail log.</small>
+                      <?php } elseif (!empty($j->AlertRetryAt)) { ?>
+                        <br><small>Alert retry after <?= safeReturn($j->AlertRetryAt) ?> UTC</small>
+                      <?php } ?>
+                    </td>
                     <td class="text-end">
                       <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#ehbRuns<?= $i ?>">Runs (<?= count($runs) ?>)</button>
                     </td>
