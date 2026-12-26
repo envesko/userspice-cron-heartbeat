@@ -141,6 +141,60 @@ foreach ([false, true] as $superseded) {
 }
 echo "PASS Guarded retries after an atomic rollback with and without a newer completion\n";
 
+// The guard is durable before the caller starts its transaction.
+foreach (['commit', 'rollback'] as $decision) {
+    $slug = cronGuard(['slug' => 'caller-' . $decision]);
+    $start = cronHeartbeatRuns($slug)[0];
+    check(!$db->inTransaction() && $start->Status === 'started' && $db->beginTransaction(),
+        'Start a caller transaction after the guard');
+    check(cronBeat($slug, 'fail', 'first result') && $db->inTransaction() &&
+        cronHeartbeatRuns($slug)[0]->Status === 'fail', 'The caller still owns the provisional result');
+    if ($decision === 'commit') {
+        check($db->commit(), 'Commit the guarded result');
+    } else {
+        check($db->rollBack() && cronHeartbeatRuns($slug) == [$start], 'Rollback restores the original start');
+    }
+    check(cronBeat($slug, 'ok', 'next result'), "Report again after caller $decision");
+    $history = cronHeartbeatRuns($slug);
+    $job = heartbeatJob($slug);
+    if ($decision === 'commit') {
+        check(count($history) === 2 && (int) $job->Runs === 2 && $history[1]->id === $start->id &&
+            $history[1]->Status === 'fail' && $history[1]->Note === 'first result',
+            'A standalone beat preserves the committed guarded result');
+    } else {
+        check(count($history) === 1 && (int) $job->Runs === 1 && $history[0]->id === $start->id,
+            'Retry must finish the rolled-back guard once. Runs=' . $job->Runs .
+            ', history=' . json_encode(array_column($history, 'Status', 'id')));
+    }
+    check($history[0]->Status === 'ok' && $history[0]->Note === 'next result' &&
+        $job->LastOutcomeId === $history[0]->id && $job->LatestRunId === $history[0]->id && !$job->stale,
+        "The summary matches the next result after caller $decision");
+    echo "PASS Guarded completion followed by caller $decision and another beat\n";
+}
+
+// A new authorized execution ends the retry window even if its start cannot be saved.
+$slug = cronGuard(['slug' => 'refused-start']);
+$start = cronHeartbeatRuns($slug)[0];
+check($db->beginTransaction() && cronBeat($slug, 'ok') && $db->rollBack() && cronHeartbeatRuns($slug) == [$start],
+    'Roll back the first guarded result');
+$newer = cronHeartbeatRecordRun($slug, 'ok', 'another execution', null);
+check($newer > $start->id && !heartbeatJob($slug)->stale, 'Another execution succeeds before the next guard');
+sql("CREATE TRIGGER reject_start BEFORE INSERT ON cron_heartbeat_runs FOR EACH ROW
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'start temporarily unavailable'");
+check(cronGuard(['slug' => $slug]) === $slug && !$db->inTransaction() && (int) heartbeatJob($slug)->Runs === 2,
+    'The guard allows the job despite the refused start');
+sql('DROP TRIGGER reject_start');
+check(cronBeat($slug, 'fail', 'new failure'), 'Report the new failure after writes resume');
+$history = cronHeartbeatRuns($slug);
+$job = heartbeatJob($slug);
+check($job->stale && $job->LastStatus === 'fail' && $job->LastOutcomeId === $history[0]->id &&
+    (int) $job->Runs === 3 && $history[0]->id > $newer && $history[0]->Status === 'fail' &&
+    (int) $history[1]->id === $newer && $history[1]->Status === 'ok' && $history[2] == $start,
+    'The new failure must stand alone. LastStatus=' . $job->LastStatus .
+    ', history=' . json_encode(array_column($history, 'Status', 'id')));
+check(cronBeat($slug, 'ok'), 'Resolve the new failure');
+echo "PASS A refused guard start cannot reuse a rolled-back completion\n";
+
 cronBeat('signal-only', 'blocked');
 check(heartbeatJob('signal-only')->stale, 'A denied start makes a signal-only job stale');
 sql("UPDATE cron_heartbeat SET Alerted = 1 WHERE CronSlug = 'signal-only'");
@@ -189,14 +243,31 @@ cronGuard(['slug' => 'delivery']);
 check((int) heartbeatJob('delivery')->Alerted === 1, 'A restart alone is not recovery');
 cronBeat('delivery', 'fail');
 check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === 2, 'The restarted job is still failing');
-cronGuard(['slug' => 'delivery']);
-cronBeat('delivery', 'ok');
+
+$failure = heartbeatJob('delivery');
+$history = cronHeartbeatRuns('delivery');
+$result = cronBeat('delivery', 'success');
 $job = heartbeatJob('delivery');
-check(!$job->stale && !(int) $job->Alerted, 'Confirmed recovery clears the alert');
+check($result === false && $job == $failure && cronHeartbeatRuns('delivery') == $history,
+    'An unknown result must leave the alerted failure intact. ' .
+    json_encode(['returned' => $result, 'status' => $job->LastStatus, 'stale' => $job->stale, 'alerted' => $job->Alerted]));
+
+cronGuard(['slug' => 'delivery']);
+$pendingJob = heartbeatJob('delivery');
+$history = cronHeartbeatRuns('delivery');
+foreach (['started', 'error', 'OK', true] as $invalid) {
+    check(cronBeat('delivery', $invalid, 'invalid result') === false && heartbeatJob('delivery') == $pendingJob &&
+        cronHeartbeatRuns('delivery') == $history, 'Reject invalid guarded status ' . json_encode($invalid));
+}
+check(cronBeat('delivery', 'ok'), 'A corrected result completes the pending guard');
+$job = heartbeatJob('delivery');
+check($job->LastOutcomeId === $history[0]->id && $job->Runs === $pendingJob->Runs &&
+    !$job->stale && !(int) $job->Alerted, 'Confirmed recovery on the original run clears the alert');
 cronGuard(['slug' => 'delivery']);
 cronBeat('delivery', 'fail');
 check(cronHeartbeatRunAlerts() === 1 && mailAttempts() === 3, 'A new outage receives a new alert');
 check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === 3, 'Repeated scans do not repeat accepted alerts');
+echo "PASS Invalid beats preserve failure and guarded recovery, then the next outage alerts once\n";
 
 // Stale detection must not drift forward when an outcome-reporting job keeps crashing.
 cronBeat('delivery', 'ok');
