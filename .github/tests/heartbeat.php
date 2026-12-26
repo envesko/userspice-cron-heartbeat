@@ -212,7 +212,7 @@ sql("CREATE TRIGGER reject_handoff BEFORE UPDATE ON cron_heartbeat FOR EACH ROW
     BEGIN
         IF OLD.AlertClaim IS NOT NULL AND NEW.AlertClaim IS NULL AND COALESCE(@reject_writes, 1) > 0 THEN
             IF @first_retry = 0 THEN
-                SET @first_retry = UNIX_TIMESTAMP(NEW.AlertRetryAt);
+                SET @first_retry = TIMESTAMPDIFF(SECOND, '1970-01-01', NEW.AlertRetryAt);
                 DO SLEEP(1);
             END IF;
             SET @reject_writes = @reject_writes - 1;
@@ -229,11 +229,11 @@ check(!empty($refused->AlertClaim) && !$refused->Alerted && !$refused->AlertRetr
 check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior, 'No resend during the write outage');
 sql('SET @reject_writes = 0');
 check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior, 'Restoring writes respects the retry delay');
-$retry = sql('SELECT AlertClaim, TIMESTAMPDIFF(SECOND, NOW(), AlertRetryAt) AS delay_seconds
+$retry = sql('SELECT AlertClaim, TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), AlertRetryAt) AS delay_seconds
     FROM cron_heartbeat WHERE CronSlug = ?', [$slug])->first();
 check($retry->AlertClaim === null && $retry->delay_seconds > 270 && $retry->delay_seconds <= 300,
     'A fresh checker recovers the original five-minute retry after persistent write errors');
-sql("UPDATE cron_heartbeat SET AlertRetryAt = NOW() WHERE CronSlug = ?", [$slug]);
+sql("UPDATE cron_heartbeat SET AlertRetryAt = UTC_TIMESTAMP() WHERE CronSlug = ?", [$slug]);
 check(cronHeartbeatRunAlerts() === 1 && cronHeartbeatRunAlerts() === 0 && mailAttempts() === ++$prior,
     'Recovered refusal is retried once');
 check(cronBeat($slug, 'ok'), 'Close the recovered outage');
@@ -261,8 +261,8 @@ foreach ([1, 2] as $failures) {
         check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior && !is_file($marker),
             'Restore the delayed refusal without an early resend');
     }
-    $retry = sql('SELECT AlertClaim, UNIX_TIMESTAMP(AlertRetryAt) AS deadline FROM cron_heartbeat WHERE CronSlug = ?',
-        [$slug])->first();
+    $retry = sql("SELECT AlertClaim, TIMESTAMPDIFF(SECOND, '1970-01-01', AlertRetryAt) AS deadline
+        FROM cron_heartbeat WHERE CronSlug = ?", [$slug])->first();
     check($retry->AlertClaim === null && $retry->deadline !== null, 'The retry was saved for the refused claim');
     $drift[$failures === 1 ? 'second save' : 'recovery'] = (int) $retry->deadline - $firstRetry;
     check(cronBeat($slug, 'ok'), 'Resolve the delayed refusal');
@@ -304,6 +304,36 @@ check(touch($marker, time() - 301) && cronHeartbeatRunAlerts() === 1 && cronHear
 sql('DROP TRIGGER reject_handoff');
 check(cronBeat($slug, 'ok'), 'Recover the final mail fixture');
 echo "PASS Refused mail after transient and persistent write errors, exact claims and uncertain handoffs\n";
+
+// New York falls back from 01:59 EDT to 01:00 EST. Pin only this checker's SQL clock.
+$refusedAt = strtotime('2026-11-01 01:58:00 -04:00');
+sql('SET @original_time_zone = @@session.time_zone');
+foreach (['direct', 'marker'] as $path) {
+    sql("SET SESSION time_zone = '-04:00', timestamp = $refusedAt");
+    $slug = 'fall-back-' . $path;
+    $prior = mailAttempts();
+    check(cronBeat($slug, 'fail'), 'Start the fall-back outage');
+    $job = heartbeatJob($slug);
+    $claim = cronHeartbeatClaimAlert($job);
+    check(!empty($claim), "Claim the $path alert before fall-back");
+    if ($path === 'direct') {
+        check(cronHeartbeatSaveRefusal($job->id, $claim, $refusedAt), 'Save the refusal before fall-back');
+    } else {
+        $marker = cronHeartbeatRefusalPath($claim);
+        check(touch($marker, $refusedAt) && cronHeartbeatRunAlerts() === 0 && !is_file($marker),
+            'Restore the refusal from its marker before fall-back');
+    }
+    sql("SET SESSION time_zone = '-05:00', timestamp = " . ($refusedAt + 299));
+    check(cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior, "No $path retry at 299 seconds");
+    $deadline = storedJob($slug)->AlertRetryAt;
+    sql('SET SESSION timestamp = ' . ($refusedAt + 300));
+    check(cronHeartbeatRunAlerts() === 1 && cronHeartbeatRunAlerts() === 0 && mailAttempts() === $prior + 1,
+        "Exactly one $path retry at 300 seconds across fall-back, stored deadline $deadline");
+    check($deadline === '2026-11-01 06:03:00', "Store the $path deadline in UTC");
+    check(cronBeat($slug, 'ok'), 'Close the fall-back outage');
+}
+sql('SET SESSION time_zone = @original_time_zone, timestamp = DEFAULT');
+echo "PASS Direct and marker retries across fall-back at 300 seconds, suppressed at 299 seconds\n";
 
 // A denial has its own history row. It cannot order authorized completions.
 foreach (['fail', 'ok'] as $result) {

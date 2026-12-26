@@ -236,7 +236,7 @@ cronBeat($slug, 'ok', 'processed 12 rows', [
                       <?php if (!empty($j->AlertClaim)) { ?>
                         <br><small>Alert in progress or unconfirmed. Check the mail log.</small>
                       <?php } elseif (!empty($j->AlertRetryAt)) { ?>
-                        <br><small>Alert retry after <?= safeReturn($j->AlertRetryAt) ?></small>
+                        <br><small>Alert retry after <?= safeReturn($j->AlertRetryAt) ?> UTC</small>
                       <?php } ?>
                     </td>
                     <td class="text-end">

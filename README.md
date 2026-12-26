@@ -87,8 +87,11 @@ recovery. Check the mail log before acting. A mailer can return `false` after a
 timeout even if the server received the message, so a retry could duplicate it.
 Acceptance alone cannot confirm inbox delivery.
 
-The five minutes start when the mailer refuses the alert. If the database
-cannot save the refusal, the checker retries the write once. If both writes
+The five minutes start when the mailer refuses the alert. Cron Heartbeat stores
+and displays the retry deadline in UTC so daylight saving changes do not
+shorten or extend the wait. Run times keep their usual time zone.
+
+If the database cannot save the refusal, the checker retries the write once. If both writes
 fail, it creates an empty file in PHP's temporary directory. The filename
 contains a hash of the random claim. The file's timestamp lets the next
 check restore the original deadline for that exact claim. Checkers need

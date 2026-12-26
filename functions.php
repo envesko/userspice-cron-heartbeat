@@ -385,7 +385,7 @@ if (!function_exists('cronHeartbeatClaimAlert')) {
         $claim = bin2hex(random_bytes(16));
         $db->query('UPDATE cron_heartbeat SET AlertClaim = ?
             WHERE id = ? AND Alerted = 0 AND AlertClaim IS NULL
-              AND (AlertRetryAt IS NULL OR AlertRetryAt <= NOW())
+              AND (AlertRetryAt IS NULL OR AlertRetryAt <= UTC_TIMESTAMP())
               AND LatestRunId <=> ? AND LastOutcomeId <=> ? AND BlockedRunId <=> ? AND LastStatus <=> ?
               AND ExpectedMins <=> ? AND LastRun <=> ? AND LastCompletedAt <=> ?',
             [$claim, $job->id, $job->LatestRunId, $job->LastOutcomeId, $job->BlockedRunId, $job->LastStatus,
@@ -407,9 +407,10 @@ if (!function_exists('cronHeartbeatSaveRefusal')) {
     {
         global $db;
         try {
-            $db->query('UPDATE cron_heartbeat SET AlertClaim = NULL,
-                AlertRetryAt = DATE_ADD(COALESCE(FROM_UNIXTIME(?), NOW()), INTERVAL 5 MINUTE)
-                WHERE id = ? AND AlertClaim = ? AND Alerted = 0', [$refusedAt, $id, $claim]);
+            // Store the deadline in UTC so a session clock change cannot alter the five-minute wait.
+            $db->query("UPDATE cron_heartbeat SET AlertClaim = NULL,
+                AlertRetryAt = TIMESTAMPADD(SECOND, COALESCE(?, UNIX_TIMESTAMP()) + 300, '1970-01-01 00:00:00')
+                WHERE id = ? AND AlertClaim = ? AND Alerted = 0", [$refusedAt, $id, $claim]);
             if (!$db->error()) {
                 return $db->count() === 1;
             }
