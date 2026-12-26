@@ -38,9 +38,10 @@ as row counts. Keep sensitive data out of notes and metadata. A working example
 ships in `files/example_cron.php`.
 
 If a guarded `cronBeat()` returns `false` after a database rollback, retry it in
-the same request before calling `cronGuard()` again. The retry uses the original
-run ID. A successful beat closes that run. Another beat without a guard records
-a separate execution.
+the same request before calling `cronGuard()` again. The retry also works if
+`cronBeat()` returns `true` inside your transaction and you later roll it back.
+It reuses the original run ID while that start remains in history. After a
+commit, another beat without a guard records a separate execution.
 
 ## Access control
 

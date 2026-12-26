@@ -141,6 +141,37 @@ foreach ([false, true] as $superseded) {
 }
 echo "PASS Guarded retries after an atomic rollback with and without a newer completion\n";
 
+// The guard is durable before the caller starts its transaction.
+foreach (['commit', 'rollback'] as $decision) {
+    $slug = cronGuard(['slug' => 'caller-' . $decision]);
+    $start = cronHeartbeatRuns($slug)[0];
+    check(!$db->inTransaction() && $start->Status === 'started' && $db->beginTransaction(),
+        'Start a caller transaction after the guard');
+    check(cronBeat($slug, 'fail', 'first result') && $db->inTransaction() &&
+        cronHeartbeatRuns($slug)[0]->Status === 'fail', 'The caller still owns the provisional result');
+    if ($decision === 'commit') {
+        check($db->commit(), 'Commit the guarded result');
+    } else {
+        check($db->rollBack() && cronHeartbeatRuns($slug) == [$start], 'Rollback restores the original start');
+    }
+    check(cronBeat($slug, 'ok', 'next result'), "Report again after caller $decision");
+    $history = cronHeartbeatRuns($slug);
+    $job = heartbeatJob($slug);
+    if ($decision === 'commit') {
+        check(count($history) === 2 && (int) $job->Runs === 2 && $history[1]->id === $start->id &&
+            $history[1]->Status === 'fail' && $history[1]->Note === 'first result',
+            'A standalone beat preserves the committed guarded result');
+    } else {
+        check(count($history) === 1 && (int) $job->Runs === 1 && $history[0]->id === $start->id,
+            'Retry must finish the rolled-back guard once. Runs=' . $job->Runs .
+            ', history=' . json_encode(array_column($history, 'Status', 'id')));
+    }
+    check($history[0]->Status === 'ok' && $history[0]->Note === 'next result' &&
+        $job->LastOutcomeId === $history[0]->id && $job->LatestRunId === $history[0]->id && !$job->stale,
+        "The summary matches the next result after caller $decision");
+    echo "PASS Guarded completion followed by caller $decision and another beat\n";
+}
+
 cronBeat('signal-only', 'blocked');
 check(heartbeatJob('signal-only')->stale, 'A denied start makes a signal-only job stale');
 sql("UPDATE cron_heartbeat SET Alerted = 1 WHERE CronSlug = 'signal-only'");
